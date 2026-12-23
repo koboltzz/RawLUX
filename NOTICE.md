@@ -11,7 +11,7 @@
   (`CameraToneBalance.kt`). GPL-3.0 section 13 and AGPL-3.0 section 13 allow that combination.
 - Full licence texts: [`LICENSES/`](LICENSES) (REUSE layout). Files without an inline header
   are annotated in [`REUSE.toml`](REUSE.toml).
-- RawLUX R1.0 is an independent fork of [RawLens 2.4.67](https://github.com/matthew777777/RawLens/tree/eeceb22dd2711987f4add65ef036a5b52c975c85).
+- RawLUX R1.0 is a fork of [RawLens 2.4.67](https://github.com/matthew777777/RawLens/tree/eeceb22dd2711987f4add65ef036a5b52c975c85).
   The release includes the [native source tree](upstream), [license index](app/assets/licenses/index.json)
   and [build instructions](BUILD.md). Original paths below refer to the RawLens layout.
   RawLUX keeps app assets under `app/assets` and native dependencies under `upstream`.
