@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Attributed FP32 public-source port, RawLens/Codex, 2026-11-01.
+// Mathematical source: RawTherapee b2ee504c47e5e6d5e054395aa12bf1fe43bd1c3c
+// rtengine/rcd_demosaic.cc, Copyright (c) 2017-2020 Luis Sanz Rodriguez
+// and Ingo Weyrich. Canonical border: Gabor Horvath, 2004-2010.
+// See upstream/RawTherapee/LICENSE and docs/refactor/rcd-replacement/provenance.md.
+// New full-resolution SSBO layout; immutable inputs per dispatch. No packing.
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) readonly restrict buffer Cfa { float cfa[]; };
+layout(binding=6,std430) restrict buffer Output { vec4 outputRgb[]; };
+layout(push_constant) uniform Params { int width; int height; int phase; int stage; } p;
+layout(binding=10,std430) readonly restrict buffer RawMetadata {
+    int sensorWidth; int sensorHeight; int rowBytes; int pixelBytes;
+    int left; int top; int width; int height;
+    vec4 black; float white; int reserved0; int reserved1; int reserved2;
+} m;
+layout(constant_id=9) const int algorithmPass=-1;
+const float eps=1e-5;
+const float epssq=1e-10;
+const ivec2 N=ivec2(0,-1), S=ivec2(0,1), W=ivec2(-1,0), E=ivec2(1,0);
+const ivec2 NW=ivec2(-1,-1), NE=ivec2(1,-1), SW=ivec2(-1,1), SE=ivec2(1,1);
+const int tileSize=194, tileStep=176;
+ivec2 tileOrigin() { int nx=(p.width+tileStep-1)/tileStep; int t=int(gl_GlobalInvocationID.z);return ivec2(t%nx,t/nx)*tileStep; }
+ivec2 tileExtent() { return min(ivec2(tileSize),ivec2(p.width,p.height)-tileOrigin()); }
+ivec2 readOrigin;
+// 16x16 owned core. Raw radius 11 also covers upstream's odd-column
+// diagonal response. Other radii follow the reconstruction dependency graph.
+shared float tileRaw[38*38];
+shared float tileVh[28*28];
+shared float tileLp[30*30];
+shared float tilePq[24*24];
+shared float tileGreen[26*26];
+shared float tileMissing[22*22];
+ivec2 coreOrigin;
+int localIndex(ivec2 site,int radius,int edge) {
+    ivec2 q=site-coreOrigin+ivec2(radius);return q.y*edge+q.x;
+}
+bool validLocal(ivec2 site) {
+    return all(greaterThanEqual(site,ivec2(0))) && all(lessThan(site,tileExtent()));
+}
+
+int reflection(int x,int n) { int period=2*n-2; int r=((x%period)+period)%period; return r<n?r:period-r; }
+int indexOf(ivec2 s) { return int(gl_GlobalInvocationID.z)*tileSize*tileSize+s.y*tileSize+s.x; }
+
+int rbIndex(ivec2 s) {
+    return int(gl_GlobalInvocationID.z)*(194*194/2)+((s.y/2)*97+s.x/2)*2+(s.y&1);
+}
+
+bool domain(ivec2 s,int margin) { return all(greaterThanEqual(s,ivec2(margin))) && all(lessThan(s,tileExtent()-ivec2(margin))); }
+int color(ivec2 s) { return (p.phase >> (2*((s.y&1)*2+(s.x&1))))&3; }
+
+// Pixel coordinates have already passed the public scalar domain/border rule.
+precise float normalizedCode(ivec2 s) { return cfa[s.y*p.width+s.x]; }
+
+precise float raw(ivec2 s) {
+    if(all(equal(readOrigin,tileOrigin()))) {
+        ivec2 q=s-coreOrigin+ivec2(11);
+        if(all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,ivec2(38,38)))) return tileRaw[q.y*38+q.x];
+    }
+    return normalizedCode(s+readOrigin);
+}
+precise float g(ivec2 s) { return tileGreen[localIndex(s,5,26)]; }
+precise float rcdInterpolate(float a,float b,float c) { return a*(b-c)+c; }
+precise float response(ivec2 s,ivec2 d) {
+    precise float v=(raw(s-3*d)-raw(s-d)-raw(s+d)+raw(s+3*d))-3.0*(raw(s-2*d)+raw(s+2*d))+6.0*raw(s);
+    return v*v;
+}
+precise float direction(ivec2 s,ivec2 a,ivec2 b) {
+    precise float va=max(epssq,response(s-a,a)+response(s,a)+response(s+a,a));
+    precise float vb=max(epssq,response(s-b,b)+response(s,b)+response(s+b,b));
+    return va/(va+vb);
+}
+precise float upstreamVh(ivec2 s) {
+    if(any(greaterThanEqual(s,ivec2(tileSize-4)))) return 0.0;
+    if(domain(s,4)) return direction(s,S,E);
+    // Upstream's scalar calloc scratch persists across tiles. Short tail tiles
+    // retain prior VH entries outside their written domain. Recompute the most
+    // recent written value from immutable CFA, avoiding inter-tile GPU races.
+    if(any(lessThan(s,ivec2(4)))) return 0.0;
+    int nx=(p.width+tileStep-1)/tileStep;
+    for(int t=int(gl_GlobalInvocationID.z);t>=0;--t) {
+        ivec2 origin=ivec2(t%nx,t/nx)*tileStep;
+        ivec2 extent=min(ivec2(tileSize),ivec2(p.width,p.height)-origin);
+        // Upstream skips an exactly 18-pixel tail before touching scratch.
+        if(extent.x==18 || extent.y==18) continue;
+        if(all(lessThan(s,extent-ivec2(4)))) {
+            readOrigin=origin;
+            precise float v=direction(s,S,E);
+            readOrigin=tileOrigin();return v;
+        }
+    }
+    return 0.0;
+}
+precise float diagonalResponse(ivec2 s,ivec2 d) {
+    // Pinned RT step 4.0 fills odd columns only; its indx/2 lookup maps
+    // both columns of each horizontal pair to that odd-column response.
+    // Preserve this actual upstream convention, including every CFA phase.
+    s.x=s.x|1;
+    if(!domain(s,3)) return 0.0;
+    return response(s,d);
+}
+precise float diagonalDirection(ivec2 s) {
+    precise float a=max(epssq,diagonalResponse(s+NW,SE)+diagonalResponse(s,SE)+diagonalResponse(s+SE,SE));
+    precise float b=max(epssq,diagonalResponse(s+NE,SW)+diagonalResponse(s,SW)+diagonalResponse(s+SW,SW));
+    return a/(a+b);
+}
+precise float refine(float c,float a,float b,float d,float e,bool cardinal) {
+    // Upstream green/VH groups pairs; diagonal PQ uses a left-associated sum.
+    precise float nb=cardinal?0.25*((a+b)+(d+e)):0.25*(a+b+d+e);
+    return abs(0.5-c)<abs(0.5-nb)?nb:c;
+}
+precise float vhAt(ivec2 s) {
+    return refine(tileVh[localIndex(s,6,28)],tileVh[localIndex(s+NW,6,28)],tileVh[localIndex(s+NE,6,28)],tileVh[localIndex(s+SW,6,28)],tileVh[localIndex(s+SE,6,28)],true);
+}
+precise float rawGradient(ivec2 s,ivec2 d) {
+    return eps+(abs(raw(s-d)-raw(s+d))+abs(raw(s)-raw(s+2*d)))+(abs(raw(s+d)-raw(s+3*d))+abs(raw(s+2*d)-raw(s+4*d)));
+}
+precise float greenEstimate(ivec2 s,ivec2 d) {
+    precise float l=tileLp[localIndex(s,7,30)];
+    return raw(s+d)*(l+l)/(eps+l+tileLp[localIndex(s+2*d,7,30)]);
+}
+precise float nativeColor(ivec2 s,int c) {
+    // Called only at a site whose known R/B channel is c.
+    return raw(s);
+}
+precise float diagonalGradient(ivec2 s,ivec2 d) {
+    return eps+abs(raw(s+d)-raw(s-d))+abs(raw(s+d)-raw(s+3*d))+abs(g(s)-g(s+2*d));
+}
+precise float colorAt(ivec2 s,int c) {
+    return color(s)==c?raw(s):tileMissing[localIndex(s,3,22)];
+}
+precise float cardinalGradient(ivec2 s,ivec2 d,int c) {
+    precise float first=eps+abs(g(s)-g(s+2*d));
+    return first+abs(colorAt(s-d,c)-colorAt(s+d,c))+abs(colorAt(s+d,c)-colorAt(s+3*d,c));
+}
+
+layout(binding=7,std430) restrict buffer ProductConfig { uint config[]; };
+layout(binding=8,rgba16f) uniform writeonly image2D halfOutputImage;
+float parameter(int n) { return uintBitsToFloat(config[n]); }
+precise vec4 mapValue(int x,int y) {
+    int base=16+(y*int(config[6])+x)*4;
+    return vec4(parameter(base),parameter(base+1),parameter(base+2),parameter(base+3));
+}
+void productPixel(ivec2 site,vec3 sourceRgb) {
+    if(site.x>=p.width || site.y>=p.height) return;
+    int index=site.y*p.width+site.x;
+    precise vec3 rgb=sourceRgb;
+    precise vec3 wb=vec3(parameter(2),parameter(3),parameter(4));
+    precise float minimum=min(wb.r,min(wb.g,wb.b));
+    precise vec3 t=clamp((rgb-vec3(0.70))/vec3(0.99-0.70),0.0,1.0);
+    precise vec3 white=t*t*(vec3(3.0)-2.0*t);
+    precise float blend=max(white.r,max(white.g,white.b));
+    rgb=rgb+(vec3(minimum)/wb-rgb)*blend;
+    if(config[11]!=0u) {
+        precise float nx=clamp((float(site.x)*float(max(1,m.reserved2))+0.5*float(max(1,m.reserved2)-1)+float(int(config[0])-int(config[7])))/float(int(config[9])-int(config[7])),0.0,1.0)*float(config[6]-1u);
+        precise float ny=clamp((float(site.y)*float(max(1,m.reserved2))+0.5*float(max(1,m.reserved2)-1)+float(int(config[1])-int(config[8])))/float(int(config[10])-int(config[8])),0.0,1.0)*float(config[5]-1u);
+        int x=int(nx),y=int(ny),x1=min(x+1,int(config[6])-1),y1=min(y+1,int(config[5])-1);
+        precise vec4 a=mapValue(x,y)+(mapValue(x1,y)-mapValue(x,y))*(nx-float(x));
+        precise vec4 b=mapValue(x,y1)+(mapValue(x1,y1)-mapValue(x,y1))*(nx-float(x));
+        precise vec4 gains=a+(b-a)*(ny-float(y));
+        rgb*=vec3(gains.x,0.5*(gains.y+gains.z),gains.w);
+    }
+    if(any(isnan(rgb)) || any(isinf(rgb)) || any(lessThan(rgb,vec3(0.0))) || any(greaterThan(rgb,vec3(65504.0)))) atomicOr(config[12],1u);
+    uvec2 rounded=uvec2(packHalf2x16(rgb.rg),packHalf2x16(vec2(rgb.b,1.0)));
+    imageStore(halfOutputImage,site,vec4(unpackHalf2x16(rounded.x),unpackHalf2x16(rounded.y)));
+}
+
+
+void writePixel(ivec2 site,vec3 rgb) {
+    int stage=(algorithmPass<0?p.stage:algorithmPass);
+    if(stage==3 || stage==5) productPixel(site,rgb);
+    else outputRgb[site.y*p.width+site.x]=vec4(rgb,1.0);
+}
+
+precise float reconstructGreen(ivec2 s) {
+    if(color(s)==1 || !domain(s,4)) return raw(s);
+    precise float ng=rawGradient(s,N),sg=rawGradient(s,S),wg=rawGradient(s,W),eg=rawGradient(s,E);
+    precise float ne=greenEstimate(s,N),se=greenEstimate(s,S),we=greenEstimate(s,W),ee=greenEstimate(s,E);
+    precise float ve=(sg*ne+ng*se)/(ng+sg),he=(wg*ee+eg*we)/(eg+wg);
+    return rcdInterpolate(vhAt(s),he,ve);
+}
+precise float reconstructMissing(ivec2 s) {
+    if(color(s)==1) return 0.0;
+    if(!domain(s,4)) return raw(s);
+    precise float nwg=diagonalGradient(s,NW),neg=diagonalGradient(s,NE),swg=diagonalGradient(s,SW),seg=diagonalGradient(s,SE);
+    precise float nwe=raw(s+NW)-g(s+NW),nee=raw(s+NE)-g(s+NE),swe=raw(s+SW)-g(s+SW),see=raw(s+SE)-g(s+SE);
+    precise float pe=(nwg*see+seg*nwe)/(nwg+seg),qe=(neg*swe+swg*nee)/(neg+swg);
+    precise float disc=refine(tilePq[localIndex(s,4,24)],tilePq[localIndex(s+NW,4,24)],tilePq[localIndex(s+NE,4,24)],tilePq[localIndex(s+SW,4,24)],tilePq[localIndex(s+SE,4,24)],false);
+    return g(s)+rcdInterpolate(disc,qe,pe);
+}
+void reconstructLocal() {
+    // Uniform exits precede all barriers. Last partial canonical tiles preserve
+    // their established ownership, borders and exactly-18-pixel skip rule.
+    if(any(greaterThanEqual(ivec2(gl_WorkGroupID.xy),ivec2(11,11))) || tileExtent().x==18 || tileExtent().y==18) return;
+    coreOrigin=ivec2(gl_WorkGroupID.xy)*ivec2(16,16)+ivec2(9);
+    if(any(greaterThanEqual(coreOrigin,tileExtent()-ivec2(9)))) return;
+    readOrigin=tileOrigin();
+    for(uint k=gl_LocalInvocationIndex;k<38u*38u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%38,int(k)/38)-ivec2(11);
+        ivec2 sensor=s+readOrigin;
+        tileRaw[k]=all(greaterThanEqual(sensor,ivec2(0))) && all(lessThan(sensor,ivec2(p.width,p.height)))?normalizedCode(sensor):0.0;
+    }
+    barrier();
+    for(uint k=gl_LocalInvocationIndex;k<28u*28u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%28,int(k)/28)-ivec2(6);
+        // Retained VH entries outside a short tile's written domain may have
+        // been set by an earlier tile. upstreamVh independently recomputes it.
+        tileVh[k]=upstreamVh(s);
+    }
+    for(uint k=gl_LocalInvocationIndex;k<30u*30u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%30,int(k)/30)-ivec2(7);
+        tileLp[k]=domain(s,2) && color(s)!=1?raw(s)+0.5*(raw(s+N)+raw(s+S)+raw(s+W)+raw(s+E))+0.25*(raw(s+NW)+raw(s+NE)+raw(s+SW)+raw(s+SE)):0.0;
+    }
+    for(uint k=gl_LocalInvocationIndex;k<24u*24u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%24,int(k)/24)-ivec2(4);
+        tilePq[k]=domain(s,4) && color(s)!=1?diagonalDirection(s):0.0;
+    }
+    barrier();
+    for(uint k=gl_LocalInvocationIndex;k<26u*26u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%26,int(k)/26)-ivec2(5);
+        tileGreen[k]=validLocal(s)?reconstructGreen(s):0.0;
+    }
+    barrier();
+    for(uint k=gl_LocalInvocationIndex;k<22u*22u;k+=256u) {
+        ivec2 s=coreOrigin+ivec2(int(k)%22,int(k)/22)-ivec2(3);
+        tileMissing[k]=validLocal(s)?reconstructMissing(s):0.0;
+    }
+    barrier();
+    ivec2 s=coreOrigin+ivec2(gl_LocalInvocationID.xy);
+    if(!domain(s,9)) return;
+    int c=color(s);
+    precise float missing=tileMissing[localIndex(s,3,22)];
+    precise vec3 result=c==0?vec3(raw(s),g(s),missing):c==2?vec3(missing,g(s),raw(s)):vec3(0.0,g(s),0.0);
+    if(c==1) for(int k=0;k<=2;k+=2) {
+        precise float ng=cardinalGradient(s,N,k),sg=cardinalGradient(s,S,k),wg=cardinalGradient(s,W,k),eg=cardinalGradient(s,E,k);
+        precise float ne=colorAt(s+N,k)-g(s+N),se=colorAt(s+S,k)-g(s+S),we=colorAt(s+W,k)-g(s+W),ee=colorAt(s+E,k)-g(s+E);
+        precise float ve=(ng*se+sg*ne)/(ng+sg),he=(eg*we+wg*ee)/(eg+wg);
+        result[k]=g(s)+rcdInterpolate(vhAt(s),he,ve);
+    }
+    ivec2 site=s+tileOrigin();
+    writePixel(site,max(vec3(0.0),result));
+}
+
+void main() {
+    int stage=(algorithmPass<0?p.stage:algorithmPass);
+    if(stage==0 || stage==3) { reconstructLocal();return; }
+    ivec2 s=ivec2(gl_GlobalInvocationID.xy);
+    if(stage==4 || stage==5) {
+        if(s.x>=p.width || s.y>=p.height) return;
+        if(s.x>=9 && s.y>=9 && s.x<p.width-9 && s.y<p.height-9) return;
+        precise vec3 total=vec3(0.0); ivec3 count=ivec3(0);
+        for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+            ivec2 n=s+ivec2(x,y);
+            if(n.x<0 || n.y<0 || n.x>=p.width || n.y>=p.height) continue;
+            int nc=color(n); total[nc]+=normalizedCode(n); count[nc]++;
+        }
+        precise vec3 result=total/vec3(count); result[color(s)]=normalizedCode(s);
+        writePixel(s,result);return;
+    }
+}

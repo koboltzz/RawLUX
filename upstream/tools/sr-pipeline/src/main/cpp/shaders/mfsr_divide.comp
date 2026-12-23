@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// srp:bda - <name>_b.spv (_ab for the halfacc twin too): buffers larger than maxStorageBufferRange
+// (Adreno: 128 MiB; MFSR's output is 144 MB at 12 MP 1x, 576 MB at 2x) are reached through
+// device addresses in push words 24..29 (slot k = pad[13 + 2k], pad[14 + 2k]): a descriptor
+// would only cover the first 128 MiB and the rest of the image would read back black.
+#ifdef SRP_BDA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer SrpFloats { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer SrpUints { uint v[]; };
+#define SRP_ADDR(k) uvec2(p.pad[13 + 2 * (k)], p.pad[14 + 2 * (k)])
+#endif
+// divide.comp in place over the whole image: num /= den.
+layout(local_size_x = 256) in;
+struct HmsrPush {
+  uint width; uint height; uint pixelCount; uint tileCount;
+  uint level; uint tileSize; float scale;
+  float alpha; float beta; float robustness; uint mode;
+  uint pad[21];
+};
+layout(push_constant) uniform Push { HmsrPush p; };
+// Grid (MobileMerge, pad[20] != 0): a 2D dispatch whose rows hold pad[20] items each and pad[19] items in all,
+// so every invocation takes at most one item: no second grid-stride pass and no gl_NumWorkGroups. On the
+// S26 Ultra (Adreno 840) the 1D grid-stride loop wrote only its first 65535 x 256 items at 2x (black below).
+// pad[20] == 0: the 1D grid-stride loop as before.
+#define SRP_FIRST (p.pad[20] != 0u ? gl_GlobalInvocationID.x + gl_WorkGroupID.y * p.pad[20] : gl_GlobalInvocationID.x)
+#define SRP_STRIDE (p.pad[20] != 0u ? p.pad[19] : gl_NumWorkGroups.x * 256u)
+
+#ifdef SRP_HALF_ACC
+// srp:halfacc - <name>_a.spv: packed fp16 accumulators (merge_app_a) -> fp32 RGB. pixelCount = 3 * pixels.
+#ifndef SRP_BDA
+layout(set = 0, binding = 0) readonly buffer Acc { uint acc_[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o_[]; };
+#else
+#define acc_ (SrpUints(SRP_ADDR(0)).v)
+#define o_ (SrpFloats(SRP_ADDR(1)).v)
+#endif
+void main() {
+  for (uint q = SRP_FIRST; q < p.pixelCount / 3u; q += SRP_STRIDE) {
+    vec2 x = unpackHalf2x16(acc_[q*3u]), y = unpackHalf2x16(acc_[q*3u+1u]), z = unpackHalf2x16(acc_[q*3u+2u]);
+    // Mean is stored directly; zero weight -> 0/0 like the fp32 divide.
+    vec3 m = vec3(x, y.x), lw = vec3(y.y, z);   // lw = log2 weight, -65504 = zero weight
+    vec3 r = mix(vec3(0.0) / vec3(0.0), m, greaterThan(lw, vec3(-60000.0)));
+    o_[q*3u] = r.x; o_[q*3u+1u] = r.y; o_[q*3u+2u] = r.z;
+  }
+}
+#else
+#ifndef SRP_BDA
+layout(set = 0, binding = 0) buffer Num { float n_[]; };
+layout(set = 0, binding = 1) readonly buffer Den { float d_[]; };
+#else
+#define n_ (SrpFloats(SRP_ADDR(0)).v)
+#define d_ (SrpFloats(SRP_ADDR(1)).v)
+#endif
+void main() {
+  for (uint i = SRP_FIRST; i < p.pixelCount; i += SRP_STRIDE) n_[i] = n_[i] / d_[i];
+}
+#endif

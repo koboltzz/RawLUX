@@ -1,0 +1,197 @@
+{
+  "mathematical_source": "RawTherapee b2ee504c47e5e6d5e054395aa12bf1fe43bd1c3c",
+  "compiler": "shaderc v2022.3 ndk-r27-rc1\nspirv-tools v2022.4 ndk-r27-rc1\nglslang ndk-r27-rc1\n\nTarget: SPIR-V 1.0\n",
+  "shaders": {
+    "baseline": {
+      "source_sha256": "268fcf03beda416212f028fe363ed17ced2a0c0fb2a7cbeaab94472d5c66dd68",
+      "spirv_sha256": "3229cb20d06ea65d14f47b17fb3137b602af4b0608bcf58f80f032994a4bddf0",
+      "compiler_optimization": "-O0",
+      "precision": "FP32 arithmetic and stage storage; explicit final RGBA16F adapter only"
+    },
+    "optimized": {
+      "source_sha256": "25cb577c548850d6fa1f2f2dbdeedf331e173ad518dd5e1d3c2d271bbd2393ba",
+      "spirv_sha256": "78157f73e5ceed9085e0a4a72ea776062c7fe50b8f4f87b77708c86f293c84bd",
+      "compiler_optimization": "-O0",
+      "precision": "FP32 arithmetic and stage storage; explicit final RGBA16F adapter only"
+    },
+    "responsecache": {
+      "source_sha256": "512f1653af3946cc65ec5e83309f7b78984987c2905dbd70d7c928d0d7530801",
+      "spirv_sha256": "8f50e0ccbc3e4e4aacc010aaf3eb333a1fe9fbb18f3d2404c5cce6676e16e25c",
+      "compiler_optimization": "-O",
+      "precision": "FP32 arithmetic and stage storage; explicit final RGBA16F adapter only"
+    },
+    "tiled": {
+      "source_sha256": "ebd151fa7da9ea4cc1252dc6e7e0d147c48b64b4c8d754bb1d04eafd7716a004",
+      "spirv_sha256": "894c9a60f4d5d442d8d337310946f7319966b55430df22386cf77a595b18b8d0",
+      "compiler_optimization": "-O",
+      "precision": "FP32 arithmetic and stage storage; explicit final RGBA16F adapter only"
+    },
+    "images": {
+      "source_sha256": "bec06e137248dc71dd0d164b82bd7d97171cd08411a6088596a2413c95db70b6",
+      "spirv_sha256": "242d6b92faf1f6bc6d6d4db8a224fbfbc100aa21b673643dc54f331aead6eb64",
+      "compiler_optimization": "-O",
+      "precision": "FP32 arithmetic and stage storage; explicit final RGBA16F adapter only"
+    },
+    "recording_candidate": {
+      "source_sha256": "6f66a6ee8c46d6ac1109aa3378206597d98a968a1f29d9b882f0b5d37dfb1741",
+      "spirv_sha256": "d522cebc9f041d104e3f44cd4dff62b8e9cfb16ab50d1f509a17e1b020111df7",
+      "precision": "FP32 arithmetic/storage",
+      "compiler_optimization": "-O",
+      "status": "compatibility diagnostic; not primary oracle or default"
+    },
+    "recording_candidate_images": {
+      "source_sha256": "542ef391ac9ee7f4e73a8a6c95414f2d7994480952983649aaa8bf8ae18021c9",
+      "spirv_sha256": "f302bd3947eab851fc3a078231ff37881ec99d207f30dbb2281d916075c7ca82",
+      "precision": "FP32 arithmetic/RGBA32F images",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_cached": {
+      "source_sha256": "2f175ef7c2cd5337a64a7d3e3636491b6858d25c4898cee4a68b23fc87bd0be1",
+      "spirv_sha256": "dde298526b0037f261ef1e6cc07eb65d6d305312b8f2f0323af475bad97fd26a",
+      "precision": "FP32 compact stage storage and cached responses",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage0": {
+      "source_sha256": "4ab3715c5c4d5ea0e7ad5b34db22d3ed4291811216bb80513295b344c8074dfe",
+      "spirv_sha256": "b0560e3d72748728df5695c7f44692e84820dcb404f38bbcb6cba99adf78f89f",
+      "stage": 0,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage1": {
+      "source_sha256": "7824ca4dbb34e3ac0d4182ae050a61dd3212bf28213626d6f0d5e17925b53bf0",
+      "spirv_sha256": "5e3d24fd582dcf02ce2b5bc6cf9f8d3fb85d93236b31bf8226ec0e3c8bfbb354",
+      "stage": 1,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage2": {
+      "source_sha256": "feefc2c8aba61b62b70a1675eca23182abf269e0d3dc8a275e7a1a0f102f8676",
+      "spirv_sha256": "6de103c8e5cf25a6e3275d582f259ccd6fbda2702b1cf9de0f8773fb02c92a23",
+      "stage": 2,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage3": {
+      "source_sha256": "d75414ed63923061ab292ea3867928c3f3ca2acf5ca01239aacc63590a584b95",
+      "spirv_sha256": "4f0cd5e5e9c9d32b7e7b8d4341a651c49d680c603084a6e89e33483cc7fac4dc",
+      "stage": 3,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage4": {
+      "source_sha256": "c5848d09bbce4b82223d36090092d99b22f49311a2a8b78a5b1062a1bb9c22c0",
+      "spirv_sha256": "056d6ae87223c21420fcf596386e60f6a7f376627d3ec964cc26e008265d18e2",
+      "stage": 4,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage6": {
+      "source_sha256": "ab12056d61f1fe4e98963b58da2f927ef6d20f3540ff2aa1865d1bbcf783e14b",
+      "spirv_sha256": "8051fa3b4c933a8564b3c3ad7933634ab4ce6de636ee8b8068c5ed65e8ec612f",
+      "stage": 6,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_stage7": {
+      "source_sha256": "3dcf1dbd1d70d5b859ef4b9bc4f339132a275f995ba4a6ec02da697fd2fe0ebe",
+      "spirv_sha256": "49f951beca94cc99c28f558d53e31545d1444fbd79d015bed6370739840434e3",
+      "stage": 7,
+      "precision": "FP32; literal stage before optimization",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_packed": {
+      "source_sha256": "693f6ac563fae8c00aaaba83ea7e33b8e75a13330734d459fb3bf1da737b05b3",
+      "spirv_sha256": "606042e0863c37b095c60c67f746c3129c49ee58f54a877740157437a3a024aa",
+      "precision": "FP32 scalar cell guides, green and opposite storage",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "recording_candidate_direct_raw": {
+      "source_sha256": "67a391e804a6d27e139c7c30d96b86bd37d2083e3a3d5f0065bc97bf5749eba6",
+      "spirv_sha256": "19267a9821821d1c0e0be790434fba3362e40cbc2f35c863c0a3005a84a91d8d",
+      "precision": "FP32 packed stages, read-only CFA",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_pack": {
+      "source_sha256": "4a1a76267e339823c21ba029dd9ee1a22555a1d8901b50f006bf8055ecb99e37",
+      "spirv_sha256": "72a2bcb99301bd4978f9ea36e27ed7048f057eff1c4ee3e20d87ecc4a3706a93",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_rcd": {
+      "source_sha256": "3d464631564a3a1799b576eff81f5915886bf6372279ce46a1ac61d2758fbace",
+      "spirv_sha256": "13795a631fc37813fc6bf18a784dd3472e65fded0e5e4a6dde71c190cf23a5ae",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_normalize": {
+      "source_sha256": "09a64b89c9257e83cb119a7dbf28e7070e94b516fb70a7013b2529d24c54a4d0",
+      "spirv_sha256": "901d96d07a9bef3d7797f7fef55bd6167b76c61772e2bcae1706bd96b375d4a3",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_normalized_rcd": {
+      "source_sha256": "85c6f06a52beea76703e07f7fed645fb2d6bc28ece39b269c4354bdf7d33616c",
+      "spirv_sha256": "a6e9b3370a68c69621674510f1132b06ca38e118ab10197419c96d13a2652ebf",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_normalized_cached_rcd": {
+      "source_sha256": "0718c1cc1d92279f00c5489f1fe9e9dd453df71038bc387a2d5ea80c9a960453",
+      "spirv_sha256": "a3a203404fcb1a91317e649a09c94d00ace28956b3b7bee87421e3648243982e",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_normalized_shared_rcd": {
+      "source_sha256": "8455f264183fcf87145671d3fcf408b899bf1352e97e29e357e4e963aa540e14",
+      "spirv_sha256": "81698d2d4a1ba9f75b19efcd42c0d4821aa1a822eba5905520fd3dc766853dfe",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_tile_local_rcd": {
+      "source_sha256": "adc8d6ac794fe70fbbfe3874a8e15f2d98457156e5abf15f37a904857e73e017",
+      "spirv_sha256": "f85f60ca3736e4989de162adb5396edf3862a7dd69dd746935bbec802f20b9da",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_tile_image_rcd": {
+      "source_sha256": "e79646418bda219595ca1ad18bf3c64c23286401a2d80ab8d5e418756ad64786",
+      "spirv_sha256": "e4da04147b1f391c6f9951b086cc682443e4711f2db825ab4affdc2c398259a8",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_frame_global_rcd": {
+      "source_sha256": "28453af1cdca3b3eff9817dd4d9504dd4b7e023db532d6e8e257b9642edc1767",
+      "spirv_sha256": "0a6306033e5c451dd2610e5997abcc55f1beea64df1c79d6a0c4b8252cf72707",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    },
+    "requirements_frame_global_image_rcd": {
+      "source_sha256": "1ec028fd288e603938828ed5e15762f295db071d902ea1dc87d0fc08e3db26e6",
+      "spirv_sha256": "2655c3c8bd34976ebe4fc4c38f04937cdb83d2d27962cd41ea1d55281c1e0a6f",
+      "precision": "RAW16 cells, FP32 reconstruction; final half adapter only",
+      "compiler_optimization": "-O",
+      "status": "internal diagnostic"
+    }
+  }
+}

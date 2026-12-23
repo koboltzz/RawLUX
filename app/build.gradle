@@ -1,0 +1,65 @@
+plugins { id 'com.android.application' }
+android {
+    namespace = 'com.matthew.rawlens'
+    lint { checkReleaseBuilds = false }
+    compileSdk = 37
+    buildToolsVersion = '37.0.0'
+    defaultConfig {
+        applicationId = 'app.rawlux.r1_0'
+        manifestPlaceholders = [appLabel: 'RawLUX R1.0']
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 10000
+        versionName = 'R1.0'
+        buildConfigField 'boolean', 'ENABLE_UPDATE_CHECK', 'false'
+        buildConfigField 'boolean', 'MFSR_ALIGNMENT_CHECK', 'false'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    flavorDimensions += 'distribution'
+    productFlavors { github { dimension 'distribution' } }
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['java','fdroid/java','githubqnn/java']
+            kotlin.srcDirs = ['java','fdroid/java','githubqnn/java']
+            res.srcDirs = ['res']
+            resources.srcDirs = ['resources']
+            jniLibs.srcDirs = ['lib']
+            assets.srcDirs = ['assets']
+        }
+    }
+    buildFeatures { buildConfig = true }
+    packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ['**/*.so'] } }
+    androidResources { noCompress += 'tflite' }
+    buildTypes {
+        release {
+            minifyEnabled = false
+            shrinkResources = false
+        }
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+    testOptions { unitTests.returnDefaultValues = true }
+}
+configurations.configureEach {
+    resolutionStrategy.force 'androidx.core:core:1.9.0','androidx.core:core-ktx:1.9.0'
+}
+dependencies {
+    implementation 'com.google.android.material:material:1.14.0'
+    implementation project(':tools:sr-pipeline')
+    implementation 'androidx.media3:media3-muxer:1.10.0'
+    implementation 'androidx.exifinterface:exifinterface:1.4.2'
+    implementation 'androidx.core:core-ktx:1.9.0'
+    implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.mockito:mockito-core:5.24.0'
+}
+
+// Constructor mocks exercise the settings view wiring in the desktop JVM tests.
+// Load Mockito at test startup so the JDK does not need to attach dynamically.
+configurations { mockitoTestAgent }
+dependencies {
+    mockitoTestAgent('org.mockito:mockito-core:5.24.0') { transitive = false }
+}
+tasks.withType(Test).configureEach {
+    doFirst { jvmArgs "-javaagent:${configurations.mockitoTestAgent.singleFile.absolutePath}" }
+}

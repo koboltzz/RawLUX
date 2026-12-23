@@ -1,0 +1,769 @@
+{
+  "format": "rawlens-settings",
+  "formatVersion": 1,
+  "stores": {
+    "rawlens_dng_metadata": {
+      "profile_2": {
+        "t": "string",
+        "v": "{}"
+      },
+      "profile_3": {
+        "t": "string",
+        "v": "{}"
+      },
+      "profile_4": {
+        "t": "string",
+        "v": "{}"
+      },
+      "profile_5": {
+        "t": "string",
+        "v": "{}"
+      }
+    },
+    "rawlens_program_ae_v2": {
+      "profile_2": {
+        "t": "string",
+        "v": "{\"balance\":0.5,\"isoMin\":0,\"isoMax\":0,\"shutterMinNanos\":0,\"shutterMaxNanos\":66666666,\"useAutoSafeShutter\":false,\"lockMode\":\"NONE\",\"lockedIso\":0,\"lockedShutterNanos\":0,\"evBias\":-0.55,\"metering\":\"CENTER_WEIGHTED\",\"brightnessTuning\":\"NATURAL\",\"darkTarget\":0.06,\"dimTarget\":0.1,\"normalTarget\":0.16,\"brightTarget\":0.18,\"digitalGainEv\":0.0}"
+      },
+      "profile_3": {
+        "t": "string",
+        "v": "{\"balance\":0.5,\"isoMin\":0,\"isoMax\":0,\"shutterMinNanos\":0,\"shutterMaxNanos\":66666666,\"useAutoSafeShutter\":false,\"lockMode\":\"NONE\",\"lockedIso\":0,\"lockedShutterNanos\":0,\"evBias\":-0.19999999,\"metering\":\"CENTER_WEIGHTED\",\"brightnessTuning\":\"NATURAL\",\"darkTarget\":0.06,\"dimTarget\":0.1,\"normalTarget\":0.16,\"brightTarget\":0.18,\"digitalGainEv\":0.0}"
+      },
+      "profile_4": {
+        "t": "string",
+        "v": "{\"balance\":0.5,\"isoMin\":0,\"isoMax\":0,\"shutterMinNanos\":0,\"shutterMaxNanos\":66666666,\"useAutoSafeShutter\":false,\"lockMode\":\"NONE\",\"lockedIso\":0,\"lockedShutterNanos\":0,\"evBias\":-0.55,\"metering\":\"CENTER_WEIGHTED\",\"brightnessTuning\":\"NATURAL\",\"darkTarget\":0.06,\"dimTarget\":0.1,\"normalTarget\":0.16,\"brightTarget\":0.18,\"digitalGainEv\":0.0}"
+      },
+      "profile_5": {
+        "t": "string",
+        "v": "{\"balance\":0.5,\"isoMin\":0,\"isoMax\":0,\"shutterMinNanos\":0,\"shutterMaxNanos\":66666666,\"useAutoSafeShutter\":false,\"lockMode\":\"NONE\",\"lockedIso\":0,\"lockedShutterNanos\":0,\"evBias\":-0.19999999,\"metering\":\"CENTER_WEIGHTED\",\"brightnessTuning\":\"NATURAL\",\"darkTarget\":0.06,\"dimTarget\":0.1,\"normalTarget\":0.16,\"brightTarget\":0.18,\"digitalGainEv\":0.0}"
+      }
+    },
+    "rawlens_settings": {
+      "active_d_lighting": {
+        "t": "string",
+        "v": "OFF"
+      },
+      "auto_wb_keep_warm": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "auto_wb_tint": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "auto_wb_warmth_mired": {
+        "t": "int",
+        "v": 9
+      },
+      "capture_exposure_mode": {
+        "t": "int",
+        "v": 1
+      },
+      "capture_format": {
+        "t": "string",
+        "v": "JPEG"
+      },
+      "dynamic_exposure": {
+        "t": "bool",
+        "v": true
+      },
+      "dynamic_exposure_auto_shutter": {
+        "t": "bool",
+        "v": false
+      },
+      "dynamic_exposure_balance": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "dynamic_exposure_iso_limit": {
+        "t": "int",
+        "v": 0
+      },
+      "dynamic_exposure_shutter_limit": {
+        "t": "long",
+        "v": 66666666
+      },
+      "face_priority": {
+        "t": "bool",
+        "v": true
+      },
+      "hdr_enabled": {
+        "t": "bool",
+        "v": false
+      },
+      "hdr_plus_auto_quality": {
+        "t": "bool",
+        "v": false
+      },
+      "hdr_plus_auto_strength": {
+        "t": "bool",
+        "v": false
+      },
+      "hdr_plus_enabled": {
+        "t": "bool",
+        "v": false
+      },
+      "hdr_plus_high_quality": {
+        "t": "bool",
+        "v": true
+      },
+      "hdr_plus_keep_source_burst": {
+        "t": "bool",
+        "v": false
+      },
+      "hdr_plus_strength": {
+        "t": "float",
+        "v": "3.0"
+      },
+      "jpeg_adaptive_exposure": {
+        "t": "bool",
+        "v": true
+      },
+      "jpeg_adaptive_program": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "jpeg_agx_contrast": {
+        "t": "float",
+        "v": "1.5"
+      },
+      "jpeg_agx_gamut": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "jpeg_agx_highlight_ev": {
+        "t": "float",
+        "v": "6.5"
+      },
+      "jpeg_agx_hue": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "jpeg_agx_look": {
+        "t": "string",
+        "v": "BASE"
+      },
+      "jpeg_agx_purity": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "jpeg_agx_saturation": {
+        "t": "float",
+        "v": "1.08"
+      },
+      "jpeg_agx_shadow_ev": {
+        "t": "float",
+        "v": "10.0"
+      },
+      "jpeg_chroma_subsampling": {
+        "t": "string",
+        "v": "YUV_444"
+      },
+      "jpeg_clipping_protection": {
+        "t": "bool",
+        "v": false
+      },
+      "jpeg_defringe_strength": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "jpeg_demosaic": {
+        "t": "string",
+        "v": "AMAZE"
+      },
+      "jpeg_display_p3": {
+        "t": "bool",
+        "v": false
+      },
+      "jpeg_false_color_suppression": {
+        "t": "bool",
+        "v": true
+      },
+      "jpeg_highlight_headroom": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "jpeg_highlight_recovery": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "jpeg_highlight_shoulder": {
+        "t": "float",
+        "v": "0.75"
+      },
+      "jpeg_hl_opposed_default_applied": {
+        "t": "bool",
+        "v": true
+      },
+      "jpeg_hl_reconstruction": {
+        "t": "bool",
+        "v": true
+      },
+      "jpeg_local_highlight_compression": {
+        "t": "bool",
+        "v": true
+      },
+      "jpeg_quality": {
+        "t": "int",
+        "v": 99
+      },
+      "jpeg_shadow_lift": {
+        "t": "float",
+        "v": "0.3"
+      },
+      "jpeg_sky_protection": {
+        "t": "float",
+        "v": "0.85"
+      },
+      "jpeg_tone_mapper": {
+        "t": "string",
+        "v": "AGX"
+      },
+      "jpeg_ultra_hdr": {
+        "t": "bool",
+        "v": true
+      },
+      "last_camera_id": {
+        "t": "string",
+        "v": "2"
+      },
+      "lens_setup_complete": {
+        "t": "bool",
+        "v": true
+      },
+      "lens_switcher_names": {
+        "t": "string",
+        "v": "{\"3\":\"0.6x\",\"2\":\"1x\",\"4\":\"3x\",\"5\":\"10x\"}"
+      },
+      "lens_switcher_order": {
+        "t": "string",
+        "v": "3,2,4,5"
+      },
+      "lkr_dct_prior": {
+        "t": "bool",
+        "v": false
+      },
+      "lkr_denoise_strength": {
+        "t": "float",
+        "v": "0.6"
+      },
+      "lkr_full_res": {
+        "t": "bool",
+        "v": true
+      },
+      "lkr_hdr": {
+        "t": "string",
+        "v": "X9U"
+      },
+      "lkr_highlight_rec": {
+        "t": "bool",
+        "v": true
+      },
+      "lkr_lab_visible": {
+        "t": "bool",
+        "v": true
+      },
+      "lkr_middle_reference": {
+        "t": "bool",
+        "v": true
+      },
+      "lkr_network": {
+        "t": "bool",
+        "v": false
+      },
+      "lkr_no_prior": {
+        "t": "bool",
+        "v": false
+      },
+      "lkr_npu_denoise": {
+        "t": "bool",
+        "v": false
+      },
+      "lkr_zoom": {
+        "t": "string",
+        "v": "X1"
+      },
+      "logcat_file_enabled": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_enabled": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_engine": {
+        "t": "string",
+        "v": "LKR"
+      },
+      "mfsr_experimental_two_band": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_full_res": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_green_fit": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_green_fit_2x": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_halide_align": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_keep_source_burst": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_kernelnet": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_learned_noise": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_rexturation": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_rt_sharpen": {
+        "t": "bool",
+        "v": false
+      },
+      "mfsr_s3": {
+        "t": "bool",
+        "v": true
+      },
+      "mfsr_zipper_fix": {
+        "t": "bool",
+        "v": true
+      },
+      "mono_keep_color_dng": {
+        "t": "bool",
+        "v": false
+      },
+      "mono_mode": {
+        "t": "string",
+        "v": "OFF"
+      },
+      "night_mode": {
+        "t": "bool",
+        "v": false
+      },
+      "night_prev_mode": {
+        "t": "int",
+        "v": -1
+      },
+      "odrt_brl": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "odrt_brl_b": {
+        "t": "float",
+        "v": "-0.25"
+      },
+      "odrt_brl_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_brl_g": {
+        "t": "float",
+        "v": "-1.25"
+      },
+      "odrt_brl_r": {
+        "t": "float",
+        "v": "-1.25"
+      },
+      "odrt_brl_rng": {
+        "t": "float",
+        "v": "0.3"
+      },
+      "odrt_brl_st": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_brlp": {
+        "t": "float",
+        "v": "-0.5"
+      },
+      "odrt_brlp_b": {
+        "t": "float",
+        "v": "-0.5"
+      },
+      "odrt_brlp_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_brlp_g": {
+        "t": "float",
+        "v": "-1.25"
+      },
+      "odrt_brlp_r": {
+        "t": "float",
+        "v": "-1.25"
+      },
+      "odrt_cwp": {
+        "t": "float",
+        "v": "2.0"
+      },
+      "odrt_cwp_lm": {
+        "t": "float",
+        "v": "0.25"
+      },
+      "odrt_eotf22": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hc_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hc_r": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hc_r_rng": {
+        "t": "float",
+        "v": "0.4"
+      },
+      "odrt_hs_b": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_hs_b_rng": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_c": {
+        "t": "float",
+        "v": "0.25"
+      },
+      "odrt_hs_c_rng": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_cmy_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_g": {
+        "t": "float",
+        "v": "0.35"
+      },
+      "odrt_hs_g_rng": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_m": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "odrt_hs_m_rng": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_r": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_hs_r_rng": {
+        "t": "float",
+        "v": "0.8"
+      },
+      "odrt_hs_rgb_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_hs_y": {
+        "t": "float",
+        "v": "0.25"
+      },
+      "odrt_hs_y_rng": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_look": {
+        "t": "int",
+        "v": 3
+      },
+      "odrt_pt_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_pt_lmh": {
+        "t": "float",
+        "v": "0.15"
+      },
+      "odrt_pt_lmh_b": {
+        "t": "float",
+        "v": "0.15"
+      },
+      "odrt_pt_lmh_r": {
+        "t": "float",
+        "v": "0.15"
+      },
+      "odrt_pt_lml": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_pt_lml_b": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_pt_lml_g": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "odrt_pt_lml_r": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_ptl_c": {
+        "t": "float",
+        "v": "0.05"
+      },
+      "odrt_ptl_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_ptl_m": {
+        "t": "float",
+        "v": "0.06"
+      },
+      "odrt_ptl_y": {
+        "t": "float",
+        "v": "0.05"
+      },
+      "odrt_ptm_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_ptm_high": {
+        "t": "float",
+        "v": "-0.8"
+      },
+      "odrt_ptm_high_rng": {
+        "t": "float",
+        "v": "0.4"
+      },
+      "odrt_ptm_high_st": {
+        "t": "float",
+        "v": "0.4"
+      },
+      "odrt_ptm_low": {
+        "t": "float",
+        "v": "0.8"
+      },
+      "odrt_ptm_low_rng": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_ptm_low_st": {
+        "t": "float",
+        "v": "0.4"
+      },
+      "odrt_rs_bw": {
+        "t": "float",
+        "v": "0.55"
+      },
+      "odrt_rs_rw": {
+        "t": "float",
+        "v": "0.25"
+      },
+      "odrt_rs_sa": {
+        "t": "float",
+        "v": "0.35"
+      },
+      "odrt_tn_con": {
+        "t": "float",
+        "v": "1.5"
+      },
+      "odrt_tn_hcon": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "odrt_tn_hcon_enable": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "odrt_tn_hcon_pv": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_tn_hcon_st": {
+        "t": "float",
+        "v": "4.0"
+      },
+      "odrt_tn_lcon": {
+        "t": "float",
+        "v": "0.4"
+      },
+      "odrt_tn_lcon_enable": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "odrt_tn_lcon_w": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_tn_lg": {
+        "t": "float",
+        "v": "10.0"
+      },
+      "odrt_tn_off": {
+        "t": "float",
+        "v": "0.003"
+      },
+      "odrt_tn_sh": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "odrt_tn_su": {
+        "t": "float",
+        "v": "2.0"
+      },
+      "odrt_tn_toe": {
+        "t": "float",
+        "v": "0.003"
+      },
+      "photo_shutter_sound": {
+        "t": "bool",
+        "v": false
+      },
+      "portrait_cat_eye": {
+        "t": "float",
+        "v": "0.5"
+      },
+      "portrait_enabled": {
+        "t": "bool",
+        "v": false
+      },
+      "portrait_fnumber": {
+        "t": "float",
+        "v": "1.8"
+      },
+      "raw_exposure_meter_mode": {
+        "t": "string",
+        "v": "AVERAGE"
+      },
+      "raw_exposure_overlay": {
+        "t": "string",
+        "v": "OFF"
+      },
+      "raw_spot_meter": {
+        "t": "bool",
+        "v": true
+      },
+      "raw_stream_mode": {
+        "t": "string",
+        "v": "AUTO"
+      },
+      "raw_zero_shutter_lag": {
+        "t": "bool",
+        "v": false
+      },
+      "raw_zsl_frame_count": {
+        "t": "int",
+        "v": 6
+      },
+      "scope_mode": {
+        "t": "string",
+        "v": "HISTOGRAM"
+      },
+      "selected_lens_ids": {
+        "t": "stringSet",
+        "v": [
+          "2",
+          "3",
+          "4",
+          "5"
+        ]
+      },
+      "settings_pause_camera": {
+        "t": "bool",
+        "v": false
+      },
+      "tone_aces_contrast": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "tone_aces_exposure": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "tone_aces_saturation": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "tone_sigmoid_black": {
+        "t": "float",
+        "v": "1.52E-4"
+      },
+      "tone_sigmoid_colorfulness": {
+        "t": "float",
+        "v": "2.0"
+      },
+      "tone_sigmoid_contrast": {
+        "t": "float",
+        "v": "1.5"
+      },
+      "tone_sigmoid_hue": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "tone_sigmoid_skew": {
+        "t": "float",
+        "v": "0.0"
+      },
+      "tone_sigmoid_white": {
+        "t": "float",
+        "v": "1.0"
+      },
+      "update_auto_check": {
+        "t": "bool",
+        "v": false
+      },
+      "viewfinder_grid": {
+        "t": "bool",
+        "v": false
+      },
+      "viewfinder_histogram": {
+        "t": "bool",
+        "v": false
+      },
+      "viewfinder_level": {
+        "t": "bool",
+        "v": true
+      },
+      "x9u_adaptive_denoise": {
+        "t": "bool",
+        "v": true
+      }
+    },
+    "rawlens_vendor_keys": {
+      "profile_2": {
+        "t": "string",
+        "v": "{\"v\":1,\"op\":0,\"rawFps\":0,\"entries\":[{\"n\":\"android.lens.opticalStabilizationMode\",\"t\":\"Int32\",\"s\":\"request\",\"v\":\"0\",\"e\":true}]}"
+      },
+      "profile_4": {
+        "t": "string",
+        "v": "{\"v\":1,\"op\":0,\"rawFps\":0,\"entries\":[{\"n\":\"android.lens.opticalStabilizationMode\",\"t\":\"Int32\",\"s\":\"request\",\"v\":\"0\",\"e\":true}]}"
+      },
+      "profile_5": {
+        "t": "string",
+        "v": "{\"v\":1,\"op\":0,\"rawFps\":0,\"entries\":[{\"n\":\"android.lens.opticalStabilizationMode\",\"t\":\"Int32\",\"s\":\"request\",\"v\":\"0\",\"e\":true}]}"
+      }
+    },
+    "rawlens_virtual_lenses": {
+      "lenses": {
+        "t": "string",
+        "v": "[]"
+      }
+    }
+  }
+}

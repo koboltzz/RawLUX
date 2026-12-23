@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Requirements-derived RAW16 cell packing, RawLens/Codex 2026-11-01.
+// No reconstruction equations or historical backend dependency.
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=9,std430) readonly buffer Source { uint sourceWords[]; };
+layout(binding=0,std430) writeonly buffer Normalized { float cfa[]; };
+layout(binding=8,std430) writeonly buffer Probe { vec4 normalizedCells[]; };
+layout(constant_id=0) const bool WRITE_NORMALIZED=false;
+layout(binding=10,std430) readonly buffer RawMetadata {
+    int sensorWidth; int sensorHeight; int rowBytes; int pixelBytes;
+    int left; int top; int width; int height;
+    vec4 black; float white; int reserved0; int reserved1; int reserved2;
+} m;
+uint sensorCode(ivec2 s) {
+    uint address=uint(s.y)*uint(m.rowBytes)+uint(s.x)*uint(m.pixelBytes);
+    uint offset=address&3u;
+    uint value=sourceWords[address>>2u]>>(offset*8u);
+    if(offset==3u) value|=(sourceWords[(address>>2u)+1u]&255u)<<8u;
+    return value&65535u;
+}
+void main() {
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 count=(ivec2(m.width,m.height)+ivec2(1))/2;
+    if(any(greaterThanEqual(cell,count))) return;
+    uvec4 codes=uvec4(0u); precise vec4 normalized=vec4(0.0);
+    for(int q=0;q<4;++q) {
+        ivec2 local=2*cell+ivec2(q&1,q>>1);
+        if(local.x>=m.width || local.y>=m.height) continue;
+        ivec2 sensor=local+ivec2(m.left,m.top);
+        if(m.reserved2<=1) codes[q]=sensorCode(sensor);
+        else {
+            // Approximate mode: average each CFA color independently over a
+            // rectangular source-cell block; never mix R/G/B raw samples.
+            uint total=0u;uint count=0u;
+            for(int dy=0;dy<m.reserved2;++dy) for(int dx=0;dx<m.reserved2;++dx) {
+                ivec2 point=2*cell*m.reserved2+ivec2(q&1,q>>1)+2*ivec2(dx,dy);
+                if(point.x>=m.reserved0 || point.y>=m.reserved1) continue;
+                total+=sensorCode(point+ivec2(m.left,m.top));++count;
+            }
+            codes[q]=count==0u?0u:(total+count/2u)/count;
+        }
+        {
+            int quad=(sensor.y&1)*2+(sensor.x&1);
+            precise float numerator=float(codes[q])-m.black[quad];
+            precise float denominator=m.white-m.black[quad];
+            normalized[q]=clamp(numerator/denominator,0.0,1.0);
+        }
+    }
+    int index=cell.y*count.x+cell.x;
+    for(int q=0;q<4;++q) {
+        ivec2 local=2*cell+ivec2(q&1,q>>1);
+        if(local.x<m.width && local.y<m.height) cfa[local.y*m.width+local.x]=normalized[q];
+    }
+}
