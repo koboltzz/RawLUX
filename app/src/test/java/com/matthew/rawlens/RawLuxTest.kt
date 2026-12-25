@@ -96,10 +96,10 @@ class RawLuxTest {
 
     @Test fun revisionStaysLastWithLutAndFileGrouping() {
         val jpeg = CaptureFileNames.fileName(100L, CaptureFileNames.TYPE_LKR, "jpg")
-        assertTrue(jpeg.endsWith("_LK-R_R1_0.jpg"))
-        assertTrue(CaptureFileNames.withLutName(jpeg,"Test LUT.cube").endsWith("_LK-R_Test-LUT_R1_0.jpg"))
-        assertTrue(CaptureFileNames.singleDng(100L).endsWith("_R1_0.dng"))
-        assertTrue(CaptureFileNames.fileName(100L, "F02","jxl").endsWith("_F02_R1_0.jxl"))
+        assertTrue(jpeg.endsWith("_LK-R${CaptureFileNames.REVISION}.jpg"))
+        assertTrue(CaptureFileNames.withLutName(jpeg,"Test LUT.cube").endsWith("_LK-R_Test-LUT${CaptureFileNames.REVISION}.jpg"))
+        assertTrue(CaptureFileNames.singleDng(100L).endsWith("${CaptureFileNames.REVISION}.dng"))
+        assertTrue(CaptureFileNames.fileName(100L, "F02","jxl").endsWith("_F02${CaptureFileNames.REVISION}.jxl"))
         assertTrue(CaptureFileNames.burstCraw(100L).endsWith("_BURST.craw"))
         assertEquals("old_test.jpg",CaptureFileNames.withLutName("old.jpg","test"))
     }

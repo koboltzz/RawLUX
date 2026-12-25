@@ -67,6 +67,15 @@ class RotatingTextView @JvmOverloads constructor(
             }
             paint.color = context.getColor(if (unavailable) R.color.text_secondary else R.color.text_primary)
             drawFittedText(canvas, readout, paint, width / 2f, height / 2f, availableWidth, availableHeight, maxLines = 2)
+        } else if (id == R.id.lkrZoomChip &&
+            kotlin.math.abs(kotlin.math.sin(Math.toRadians(contentRotation.toDouble()))) > 0.5) {
+            // The camera UI stays portrait. Fit the rotated caption inside
+            // the existing touch target without covering the focus overlay.
+            val inset = 6f * resources.displayMetrics.density
+            val caption = text.toString().replace(' ', '\n')
+            paint.color = currentTextColor
+            drawFittedText(canvas,caption,paint,width / 2f,height / 2f,
+                height-inset,width-inset,maxLines=3)
         } else {
             super.onDraw(canvas)
         }

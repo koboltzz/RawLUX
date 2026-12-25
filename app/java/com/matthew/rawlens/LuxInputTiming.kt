@@ -3,9 +3,38 @@ package com.matthew.rawlens
 
 import java.util.Locale
 
-/** Sensor time of the inputs retained by LK-R. Excludes viewfinder and processing time. */
+/** Sensor times for received and retained LK-R frames, excluding processing. */
 internal object LuxInputTiming {
     data class Sample(val start: Long, val duration: Long?)
+    data class Capture(val frames: Int, val spanNs: Long, val maxStartNs: Long) {
+        private fun number(ns: Long) = String.format(Locale.US, "%.1f", ns / 1e6)
+        fun summary() = "Capture span · ${number(spanNs)} ms · $frames frames" +
+            "\nLongest start interval · ${number(maxStartNs)} ms"
+        fun measurement() = "captureSpanMs=${number(spanNs)} maxStartIntervalMs=${number(maxStartNs)}"
+    }
+
+    /** Use all received frames before sharpness rejection or HDR reordering.
+     * Missing or approximate sensor metadata cannot establish the true span. */
+    fun capture(samples: List<Sample>): Capture? {
+        if (samples.size < 2) return null
+        val frames = samples.sortedBy { it.start }
+        val origin = frames.first().start
+        if (origin <= 0L) return null
+        var span = 0L
+        var longest = 0L
+        var previous = origin
+        for ((i, frame) in frames.withIndex()) {
+            val duration = frame.duration ?: return null
+            val offset = frame.start - origin
+            if (duration <= 0 || duration > Long.MAX_VALUE - offset) return null
+            if (i > 0 && frame.start <= previous) return null
+            span = maxOf(span, offset + duration)
+            longest = maxOf(longest, frame.start - previous)
+            previous = frame.start
+        }
+        return Capture(frames.size, span, longest)
+    }
+
     fun from(frames: List<RawFrameMetadata>): String = report(frames.map {
         Sample(it.timestampNanos, it.exposureTimeNanos)
     })

@@ -38,16 +38,16 @@ class X9uTest {
         }
         assertEquals(X9uBurst.Tuning(3f,.45f), X9uBurst.tune(3, 2, 3f, true))
     }
-    @Test fun sixEvenInJpegAndAfterResolutionSwitch() {
+    @Test fun eightEvenInJpegAndAfterResolutionSwitch() {
         for (f in CaptureFormat.entries) for (z in listOf(LkrZoom.X1, LkrZoom.X1_5, LkrZoom.X2))
             for (full in listOf(true,false)) {
                 val s=lkr.copy(lkrZoom=z).withSuperResolution2x(full)
                 assertEquals(full, s.superResolution2x)
                 val n=ZslPolicy.zslSelectedFrameCountFor(HdrPlusSettings(),m["raw_zsl_frame_count"] as Int,f,s)
-                assertEquals(6,n)
-                assertArrayEquals(floatArrayOf(2f,-2f,0f,0f,0f,0f),shots(n,s),0f)
+                assertEquals(8,n)
+                assertArrayEquals(floatArrayOf(2f,-2f,0f,0f,0f,0f,0f,0f),shots(n,s),0f)
                 assertEquals(1,ZslPolicy.availabilitySlotCountFor(HdrPlusSettings(),n,f,s))
-                assertEquals("LK-R\n6 frames",s.quickText(MfsrEngine.LKR,n,0,true,false,false))
+                assertEquals("LK-R\n8 frames",s.quickText(MfsrEngine.LKR,n,0,true,false,false))
             }
         assertEquals(LkrZoom.X1,LkrZoom.X1.nextZoom().nextZoom().nextZoom())
         assertNull(LkrZoom.X1.crop(4096,3072))
@@ -58,7 +58,10 @@ class X9uTest {
         assertEquals(true,m["dynamic_exposure"])
         assertEquals(false,m["raw_zero_shutter_lag"])
         assertEquals("2",m["last_camera_id"])
-        assertEquals(6,m["raw_zsl_frame_count"])
+        assertEquals(8,m["raw_zsl_frame_count"])
+        assertEquals(6,X9uDefaults.initialValue("raw_zsl_frame_count",8,false))
+        assertEquals(8,X9uDefaults.initialValue("raw_zsl_frame_count",8,true))
+        assertFalse(m[LuxGyro.KEY] == true || m[LuxMotion.KEY] == true)
         assertTrue(lkr.isOn(MfsrEngine.LKR))
         assertEquals(LkrHdrMode.X9U,lkr.lkrHdr)
         assertTrue(lkr.lkrFullRes && lkr.lkrZoom == LkrZoom.X1)

@@ -5,7 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import kotlin.math.roundToInt
 
-class RawLuxCaptureTest {
+class LuxRevision39Test {
     private val lens = MfsrSettings(enabled=true,engine=MfsrEngine.LKR,lkrFullRes=false)
     private val p = CaptureExposureMode.PROGRAM
 
@@ -13,7 +13,7 @@ class RawLuxCaptureTest {
         for (d in listOf(1f, 1.7f, 1.889f, 2.625f, 3f, 3.5f, 4f)) {
             fun px(dp: Int) = (d*dp).roundToInt()
             for (w in px(230)..px(540)) for (dial in listOf(70,86)) {
-                val s = CaptureSpacing.fit(w,d,px(72),px(48),px(dial),px(8),px(14))
+                val s = CaptureSpacing.fit(w,d,px(72),px(48),px(dial),px(14),px(8))
                 val sizes = listOf(s.face, s.inner, s.ring, s.inner, s.face)
                 val centres = List(5) { w*.5f + s.offset(it) }
                 assertEquals(s.face, CaptureFace.diameter(s.dial,d))
@@ -29,14 +29,33 @@ class RawLuxCaptureTest {
         }
     }
 
+    @Test fun theFinishingRingClearsBothNeighborButtons() {
+        for (d in listOf(1f, 1.7f, 1.889f, 2.625f, 3f, 3.5f, 4f)) {
+            fun px(dp: Int) = (d*dp).roundToInt()
+            for (w in listOf(210,230,270,300,320,359,360,394,411,540)) {
+                val ring=px(if (w<360) 72 else 80)
+                val dial=px(if (w<360) 70 else 76)
+                val s=CaptureSpacing.fit(px(w),d,ring,px(48),dial,px(14),px(8))
+                val old=CaptureSpacing.fit(px(w),d,ring,px(48),dial,px(8),px(14))
+                if (w>=300) assertEquals((px(14)-px(8)).toFloat(),s.near-old.near,.001f)
+                for (n in 0..100) {
+                    val t=n/100f
+                    val radius=LuxShutterRing.outerRadius(s.ring*.5f,d,s.shutterClearance,1f,1f-t,t)
+                    assertTrue(radius+0.5f < s.offset(3)-.5f*s.inner)
+                    assertTrue(-radius-0.5f > s.offset(1)+.5f*s.inner)
+                }
+            }
+        }
+    }
+
     @Test fun burstTagIsLastEvenWithLutOrMismatch() {
         for(n in 1..59) for(ext in listOf("jpg","jxl","dng")) {
             val name = CaptureFileNames.fileName(1797980860000L,"LK-R",ext,n)
-            assertTrue(name.endsWith("_LK-R_R1_0_B$n.$ext"))
-            assertTrue(CaptureFileNames.withLutName(name,"Blue Sky.cube").endsWith("_Blue-Sky_R1_0_B$n.$ext"))
+            assertTrue(name.endsWith("_LK-R_N${n}${CaptureFileNames.REVISION}.$ext"))
+            assertTrue(CaptureFileNames.withLutName(name,"Blue Sky.cube").endsWith("_Blue-Sky_N${n}${CaptureFileNames.REVISION}.$ext"))
         }
         assertEquals(30,lens.copy(lkrFullRes=true).activeFrameCount(48))
-        assertTrue(CaptureFileNames.singleJpeg(1L).endsWith("_R1_0.jpg"))
+        assertTrue(CaptureFileNames.singleJpeg(1L).endsWith("${CaptureFileNames.REVISION}.jpg"))
         assertTrue(CaptureFileNames.fileName(1L,null,"craw",6).endsWith("001.craw"))
         assertEquals(100,LuxJpeg().chroma)
     }

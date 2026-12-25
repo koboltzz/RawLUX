@@ -137,7 +137,9 @@ internal object ControllerDebugText {
             "VF: ${stats.vfWidth}×${stats.vfHeight} $path ${stats.engine.shortLabel()} ⇄ $modeText"
         } else "VF: --"
         val rawText = if (stats.rawWidth > 0 && stats.rawHeight > 0) {
-            "RAW: ${stats.rawWidth}×${stats.rawHeight}"
+            val input = stats.sensorFormat.ifEmpty { "RAW" }
+            val screen = if (stats.displaySize.isEmpty()) "" else " · Display ${stats.displaySize}"
+            "$input ${stats.rawWidth}×${stats.rawHeight}$screen"
         } else "RAW: --"
         val glLabel = if (stats.glActive) "RAW" else "FALLBACK"
         val effects = if (!stats.glActive || devBits.isNotEmpty()) {
@@ -146,7 +148,10 @@ internal object ControllerDebugText {
         // A dead forced engine shows as starved (VfEngineMode contract), never
         // as a silently black VF.
         val starveText = if (stats.starved) " STARVED" else ""
-        return "$fpsText$starveText $msText\n$vfText · $rawText\nEffects: $effects"
+        val incoming = if (stats.inputFps > 0f)
+            String.format(java.util.Locale.US," · IN %.1f ·",stats.inputFps) else ""
+        val peaking = if (stats.peakOnFrame) " · FP" else ""
+        return "$fpsText$starveText$incoming $msText$peaking\n$vfText\n$rawText\nEffects: $effects"
     }
 
     /** RAW ZSL chip state when the caller passes no explicit state. */

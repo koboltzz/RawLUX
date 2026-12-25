@@ -63,5 +63,5 @@ vec3 aces2_output(vec3 ap1, int displayP3) {
     vec3 encoded = mix(aces2_slice(p,blue,float(displayP3)), aces2_slice(p,blue+1.0,float(displayP3)),p.b-blue);
     return mix(encoded / 12.92, pow((encoded + 0.055) / 1.055,vec3(2.4)),step(vec3(0.04045),encoded));
 }
-""".trimIndent()
+""".trimIndent() + "\n" + LuxNtrl.glsl
 }

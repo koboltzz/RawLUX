@@ -11,12 +11,12 @@
   (`CameraToneBalance.kt`). GPL-3.0 section 13 and AGPL-3.0 section 13 allow that combination.
 - Full licence texts: [`LICENSES/`](LICENSES) (REUSE layout). Files without an inline header
   are annotated in [`REUSE.toml`](REUSE.toml).
-- RawLUX R1.0 is a fork of [RawLens 2.4.67](https://github.com/matthew777777/RawLens/tree/eeceb22dd2711987f4add65ef036a5b52c975c85).
-  The release includes the [native source tree](upstream), [license index](app/assets/licenses/index.json)
-  and [build instructions](BUILD.md). Original paths below refer to the RawLens layout.
-  RawLUX keeps app assets under `app/assets` and native dependencies under `upstream`.
-- The [upstream release-source notes](upstream/docs/release-source.md) describe the original
-  repository. The RawLUX source archive contains vendored source files directly.
+- The in-app list (Settings → About → Open-source notices) is generated from
+  `app/src/main/assets/licenses/index.json`. The `checkThirdPartyLicenses` Gradle task
+  fails release builds when a runtime dependency has no entry there.
+- Corresponding source: every GitHub release is built from the matching tag of
+  https://github.com/matthew777777/RawLens, with submodules (`third_party/libjxl`) at the
+  pinned commits. See [`docs/release-source.md`](docs/release-source.md).
 
 Upstream authors provide their work without endorsing RawLens. Existing upstream copyright
 and licence notices stay attached to any copied or modified source.
@@ -29,6 +29,19 @@ https://github.com/CyberTimon/RapidRAW (`src-tauri` `shader.wgsl`), Copyright Ti
 contributors. That file is AGPL-3.0-only. The licence is bundled as
 `app/src/main/assets/licenses/AGPL-3.0-RapidRAW.txt`. RapidRAW's local detail base is not ported.
 The earlier `rapidraw_cleanup` chroma/detail port (commit `1a39ae4e`) has been removed.
+
+## RAWR NTRL (GPL-3.0-only)
+
+The [technical LUT](https://github.com/adityawarmanfw/rawr/blob/main/app/src/main/cpp/tonemap/luts/rawr_ntrl.cube)
+is from RAWR, copyright 2026 adityawarmanfw and contributors. The unmodified 33³ table
+is in validation/R1.1-B27/rawr_ntrl.cube (Git blob f0f4d334d2cb487e5dc451075b54c9b02b9f80c8).
+The APK contains the same triples converted to little-endian floats in app/resources/lux/ntrl.bin.
+LuxNtrl.kt adapts the colour conversions and interpolation described by the
+[RAWR tonemap engine](https://github.com/adityawarmanfw/rawr/blob/main/native/tonemap_engine/shaders/tonemap.comp)
+to Kotlin and OpenGL ES. B28 also adapts tonal masks and grading curves from
+[RAWR grade.glsl](https://github.com/adityawarmanfw/rawr/blob/main/native/shader_common/shaders/grade.glsl)
+and the tonemap engine referenced above. The additional controls retain the existing
+RawLUX exposure, contrast and saturation behavior. These changes are part of the GPL-3.0-only adaptation.
 
 ## rawr (GPL-3.0-only)
 

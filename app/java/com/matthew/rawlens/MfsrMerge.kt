@@ -59,7 +59,7 @@ internal object MfsrMerge {
      * (one live CFA at a time), cf. the OOM this ordering fixes.
      */
     data class MfsrFrame(
-        val frame: BufferedRawFrame,
+        val frame: MergeFrame,
         val metadata: RawFrameMetadata,
         val norm: RawNormalization
     )
@@ -125,20 +125,22 @@ internal object MfsrMerge {
      * merge order, reference first, or null when no frame is usable.
      */
     fun prepare(
-        frames: List<BufferedRawFrame>,
+        frames: List<MergeFrame>,
         middleReference: Boolean = false,
         nativeSharpness: Boolean = false,
-        metadataOf: (BufferedRawFrame) -> RawFrameMetadata
+        times: LuxStages? = null,
+        gyro: Boolean = false,
+        metadataOf: (MergeFrame) -> RawFrameMetadata
     ): List<MfsrFrame>? {
         if (frames.size < MfsrSettings.MIN_MERGE_FRAMES) return null
         val usable = describe(frames, metadataOf)
         if (usable.size < MfsrSettings.MIN_MERGE_FRAMES) return null
-        val refOrder = selectSharpest(usable, middleReference, nativeSharpness) ?: return null
+        val refOrder = selectSharpest(usable, middleReference, nativeSharpness, times, gyro) ?: return null
         return refOrder.map { usable[it] }
     }
 
     /** Metadata + normalisation per frame, capture order; unusable frames are dropped (logged). */
-    fun describe(frames: List<BufferedRawFrame>, metadataOf: (BufferedRawFrame) -> RawFrameMetadata): List<MfsrFrame> =
+    fun describe(frames: List<MergeFrame>, metadataOf: (MergeFrame) -> RawFrameMetadata): List<MfsrFrame> =
         frames.mapIndexedNotNull { index, frame ->
             try {
                 val metadata = metadataOf(frame)
@@ -157,19 +159,37 @@ internal object MfsrMerge {
      * from each RAW16 plane (black-subtracted), reference = sharpest of
      * the newest three, blurred frames dropped. Returns merge order.
      */
-    private fun selectSharpest(frames: List<MfsrFrame>, middleReference: Boolean, nativeSharpness: Boolean): List<Int>? {
+    private fun selectSharpest(frames: List<MfsrFrame>, middleReference: Boolean, nativeSharpness: Boolean,
+                               times: LuxStages?, gyro: Boolean): List<Int>? {
         return try {
             val sharpness = frames.map { sharp ->
                 val plane = sharp.frame.view()
                 val pixels = requireNotNull(plane.buffer) { "MFSR frame has no readable RAW plane" }
                 val pattern = sharp.norm.sensorPattern
                 val norm = sharp.norm
-                if (nativeSharpness && plane.format == android.graphics.ImageFormat.RAW_SENSOR && plane.pixelStride == 2) {
-                    val score = LkrBridge.nativeSharpness(pixels.duplicate().also { it.rewind() },
-                        sharp.metadata.imageWidth, sharp.metadata.imageHeight, plane.rowStride / 2,
-                        dngCodesFor(pattern), norm.blackLevels.toFloatArray())
-                    if (score.isFinite()) return@map score
+                val packed = PackedRawFormat.ofInt(plane.format)
+                if (nativeSharpness && packed != null && plane.width == sharp.metadata.imageWidth &&
+                    plane.height == sharp.metadata.imageHeight) {
+                    val score = X9uResidual.packedScore(plane, packed, dngCodesFor(pattern), norm.blackLevels.toFloatArray())
+                    if (score.isFinite()) {
+                        if (times != null) times.packedScores++
+                        return@map score
+                    }
                 }
+                // A CRAW decode is already RAW16. Metadata still describes
+                // the capture format and must be preserved for DNG/EXIF.
+                if (nativeSharpness && plane.canScoreRaw16(sharp.metadata.imageWidth, sharp.metadata.imageHeight,
+                        sharp.metadata.rawImageFormat, sharp.frame is LuxStoredFrame)) {
+                    val score = try {
+                        LkrBridge.nativeSharpness(pixels.duplicate(), plane.width, plane.height, plane.rowStride / 2,
+                            dngCodesFor(pattern), norm.blackLevels.toFloatArray())
+                    } catch (_: UnsatisfiedLinkError) { Double.NaN }
+                    if (score.isFinite()) {
+                        if (times != null) times.raw16Scores++
+                        return@map score
+                    }
+                }
+                if (times != null) times.kotlinScores++
                 val codeAt = plane.sampleReader()
                 BurstSharpness.measure(
                     sharp.metadata.imageWidth, sharp.metadata.imageHeight,
@@ -178,8 +198,35 @@ internal object MfsrMerge {
                     codeAt(x, y) - norm.blackAt(x, y)
                 }
             }
-            val plan = BurstSharpness.plan(sharpness, MfsrSettings.MIN_MERGE_FRAMES, middleReference)
-            logPlan("ZSL", frames.map { it.frame.timestampNanos }, sharpness, plan)
+            val base = BurstSharpness.plan(sharpness, MfsrSettings.MIN_MERGE_FRAMES, middleReference, longLkr = nativeSharpness)
+            val plan = if (gyro && nativeSharpness) {
+                val travel=frames.map {
+                    when (val input = it.frame) {
+                        is BufferedRawFrame -> input.gyroTravel.takeUnless { input.metadataApproximate }
+                        is LuxStoredFrame -> input.info.gyroTravel.takeUnless { input.info.approximate }
+                        else -> null
+                    }
+                }
+                val stamps=frames.map { it.frame.timestampNanos }
+                val motion=LuxGyro.refine(base,sharpness,travel,MfsrSettings.MIN_MERGE_FRAMES,times)
+                // Never concatenate two moves across a panning scene. An
+                // unsupported RAW layout must keep the original optical plan.
+                val chosen=if (motion.order.first()!=base.order.first()) motion else try {
+                    LuxGyro.background(motion,sharpness,travel,stamps,times) { i ->
+                        val candidate=frames[i]
+                        val green=dngCodesFor(candidate.norm.sensorPattern).indexOf(1)
+                        X9uResidual.background(candidate.frame.view(),green)
+                    }
+                } catch (_: RuntimeException) { motion }
+                if (times!=null) {
+                    val ref=chosen.order.first()
+                    times.gyroRefChanged=ref!=base.order.first()
+                    times.gyroRefDeltaMs=(stamps[ref]-stamps[base.order.first()])/1_000_000L
+                    times.gyroRefMicroRad=travel[ref]?.let { (it*1_000_000).toInt() } ?: -1
+                }
+                chosen
+            } else base
+            if (!nativeSharpness || times != null) logPlan("ZSL", frames.map { it.frame.timestampNanos }, sharpness, plan)
             plan.order
         } catch (failure: Exception) {
             Log.w(LOG_TAG, "sharp selection failed, keeping capture order", failure)
@@ -526,7 +573,7 @@ internal object MfsrMerge {
             context, kept.map { sharp ->
                 {
                     decodeSharp(sharp).also {
-                        RawImageOwnership.release(sharp.frame.image)
+                        (sharp.frame as? BufferedRawFrame)?.let { RawImageOwnership.release(it.image) }
                     }
                 }
             }, w, h,

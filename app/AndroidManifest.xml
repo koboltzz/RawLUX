@@ -45,6 +45,13 @@
     <!-- No Auto Backup: settings are hardware-tied (lens setup, calibration)
         and a restore impersonates a fresh install — uninstall must reset.
         Intentional transfer stays available via Settings → Settings backup. -->
+    <queries>
+        <!-- The pre-transfer release and only providers using our transfer protocol. -->
+        <package android:name="app.rawlux.r1_0" />
+        <provider android:authorities="${previousRawLux}.settings" />
+        <intent><action android:name="app.rawlux.action.READ_SETTINGS" /></intent>
+        <intent><action android:name="app.rawlux.action.OPEN_BACKUP" /></intent>
+    </queries>
     <application
         android:name=".RawLensApp"
         android:allowBackup="false"
@@ -55,6 +62,17 @@
         android:label="${appLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.RawLens">
+        <!-- The provider authenticates the real calling UID, package, revision and
+             signature before opening a read-only pipe. No URI grants. -->
+        <provider
+            android:name=".LuxSettingsProvider"
+            android:authorities="${applicationId}.settings"
+            android:exported="true"
+            android:grantUriPermissions="false">
+            <intent-filter>
+                <action android:name="app.rawlux.action.READ_SETTINGS" />
+            </intent-filter>
+        </provider>
         <provider
             android:name=".BurstFileProvider"
             android:authorities="${applicationId}.bursts"
@@ -74,10 +92,16 @@
         <activity
             android:name=".WelcomeActivity"
             android:exported="true"
-            android:screenOrientation="portrait">
+            android:screenOrientation="fullSensor"
+            android:configChanges="orientation|screenSize|smallestScreenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Navigation only. Export always requires a user gesture and the system picker. -->
+            <intent-filter>
+                <action android:name="app.rawlux.action.OPEN_BACKUP" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
         <activity
@@ -91,12 +115,14 @@
                 android:value="Importing and developing queued linear DNG photos" />
         </service>
         <activity android:name=".DevelopQueueActivity" android:exported="false"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="fullSensor"
+            android:configChanges="orientation|screenSize|smallestScreenSize" />
         <!-- Offline burst merge: staged _BURST.craw takes only, never RAW video. -->
         <activity
             android:name=".MergesActivity"
             android:exported="false"
-            android:screenOrientation="portrait">
+            android:screenOrientation="fullSensor"
+            android:configChanges="orientation|screenSize|smallestScreenSize">
         </activity>
     </application>
 </manifest>

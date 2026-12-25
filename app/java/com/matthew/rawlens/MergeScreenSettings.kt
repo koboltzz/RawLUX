@@ -40,6 +40,7 @@ internal object MergeScreenSettings {
         agxShadowEv = prefs.getFloat(MainActivity.KEY_JPEG_AGX_SHADOW_EV, 10f),
         agxHighlightEv = prefs.getFloat(MainActivity.KEY_JPEG_AGX_HIGHLIGHT_EV, 6.5f),
         agxGamutCompression = prefs.getFloat(MainActivity.KEY_JPEG_AGX_GAMUT, 0f),
+        adaptiveHighlights = prefs.getBoolean(LuxAutoHighlight.ADAPTIVE, true),
         adaptiveExposureAuto = prefs.getBoolean(MainActivity.KEY_JPEG_ADAPTIVE_EXPOSURE, true),
         adaptiveExposureProgramStrength = prefs.let { preferences ->
             if (preferences.contains(MainActivity.KEY_JPEG_ADAPTIVE_PROGRAM)) {

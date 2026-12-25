@@ -169,7 +169,6 @@ private fun MainActivity.showRawFrameRateDialog(
     onSelected: (android.app.Dialog, Int) -> Unit
 ) {
     val dialog = android.app.Dialog(this)
-    val root = android.widget.FrameLayout(this)
     val column = android.widget.LinearLayout(this).apply {
         orientation = android.widget.LinearLayout.VERTICAL
         setPadding(dp(16), dp(12), dp(16), dp(12))
@@ -249,35 +248,6 @@ private fun MainActivity.showRawFrameRateDialog(
         setBackgroundResource(value.resourceId)
         setOnClickListener { dialog.dismiss() }
     }, android.widget.LinearLayout.LayoutParams(-1, -2))
-    root.addView(column, android.widget.FrameLayout.LayoutParams(-1, -1, android.view.Gravity.CENTER))
-    dialog.setContentView(root)
-    root.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
-        override fun onPreDraw(): Boolean {
-            val quarterTurn = kotlin.math.abs(controlRotationDegrees.toInt() % 180) == 90
-            val availableWidth = if (quarterTurn) root.height else root.width
-            val availableHeight = if (quarterTurn) root.width else root.height
-            val width = minOf(dp(380), availableWidth - dp(32)).coerceAtLeast(1)
-            val height = minOf(dp(124 + labels.size * 68), availableHeight - dp(32)).coerceAtLeast(1)
-            column.rotation = controlRotationDegrees
-            if (column.layoutParams.width != width || column.layoutParams.height != height) {
-                column.layoutParams = android.widget.FrameLayout.LayoutParams(width, height, android.view.Gravity.CENTER)
-                return false
-            }
-            return true
-        }
-    })
-    val orientationListener = object : android.view.OrientationEventListener(this) {
-        override fun onOrientationChanged(orientation: Int) {
-            root.postInvalidateDelayed(100L)
-        }
-    }
-    dialog.setOnDismissListener { orientationListener.disable() }
-    dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+    LuxMenuLayout.showIn(dialog,this,column,380,fixedHeight=true)
     dialog.show()
-    orientationListener.enable()
-    dialog.window?.apply {
-        setBackgroundDrawableResource(android.R.color.transparent)
-        setLayout(-1, -1)
-        ImmersiveMode.apply(this)
-    }
 }

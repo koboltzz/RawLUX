@@ -9,6 +9,11 @@ layout(binding = 2, rgba8) writeonly uniform highp image2D img_gainmap;
 uniform highp ivec2 u_size;
 uniform highp ivec2 u_gainmap_size;
 uniform highp int u_basic;
+#ifdef RAWLUX_AGX
+uniform highp float u_luxStrength;
+uniform highp vec4 u_luxCurve[64];
+highp float luxAt(int i) { return u_luxCurve[i >> 2][i & 3]; }
+#endif
 // PHOTO_CUBE
 uniform highp int u_display_p3;
 // HDR PQ stills (JXL): 1 preserves scene highlights above SDR white and
@@ -215,6 +220,42 @@ highp float grain_hash(ivec2 p, uint channel) {
     return hash01(p + ivec2(int(u_grain_seed & 65535u), int(u_grain_seed >> 16)), channel);
 }
 
+#ifdef RAWLUX_AGX
+// Reuse the read-only, scene-linear texture. Apply the same local exposure
+// adjustment to the SDR base and the scene used for gain-map generation.
+// Keep the two radii in full-resolution units on both output dispatches.
+highp float luxSample(ivec2 p) {
+    highp vec3 c = imageLoad(img_scene,clamp(p,ivec2(0),u_size-ivec2(1))).rgb;
+    return max(0.0,dot(c,vec3(0.2722287,0.6740818,0.0536895)));
+}
+highp float luxTexture(ivec2 p, highp float center, highp float peak) {
+    highp float strength = u_luxStrength * smoothstep(0.34,0.66,center)
+                          * (1.0-smoothstep(0.85,0.98,peak));
+    if (strength <= 0.0) return 1.0;
+    highp float fine = 4.0*center;
+    highp float wide = 0.0;
+    highp float lo = center;
+    highp float hi = center;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 d = ivec2(i==0 ? 1 : (i==1 ? -1 : 0), i==2 ? 1 : (i==3 ? -1 : 0));
+        highp float a = luxSample(p+3*d);
+        highp float b = luxSample(p+12*d);
+        highp float c = luxSample(p+9*ivec2(d.x+d.y,d.y-d.x));
+        fine += a;
+        wide += b+c;
+        lo = min(lo,min(a,min(b,c)));
+        hi = max(hi,max(a,max(b,c)));
+    }
+    // A flat or clipped patch cannot provide texture. Skip strong boundaries
+    // and cap the adjustment in stops. Never sharpen channels separately.
+    highp float spread = (hi-lo)/max(center,1.e-5);
+    highp float guard = 1.0-smoothstep(0.18,0.48,spread);
+    highp float detail = log2(max(fine,1.e-4)/max(wide,1.e-4));
+    highp float ev = clamp(0.75*detail,-0.055,0.055);
+    return exp2(ev * strength * guard * smoothstep(0.003,0.018,abs(detail)));
+}
+#endif
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     #ifdef RAWLENS_JXL
@@ -247,10 +288,28 @@ void main() {
     highp mat3 outputMatrix = u_display_p3 != 0 ? REC2020_TO_DISPLAY_P3 : REC2020_TO_SRGB;
     highp vec3 outputLinear;
     if (u_basic == 3) outputLinear = aces2_output(tl_aces_pre(balancedAcescg), u_display_p3);
+    else if (u_basic == 5) outputLinear = lux_ntrl(tl_aces_pre(balancedAcescg), u_display_p3);
     else if (u_basic == 4) outputLinear = odrt(balancedRec2020, u_display_p3);
     else if (u_basic == 2) outputLinear = outputMatrix * dt_sigmoid(balancedRec2020);
     else outputLinear = compress_output_gamut(outputMatrix * agx_base(balancedAcescg));
 
+#ifdef RAWLUX_AGX
+    // Keep the original display transform for the lower tones. Scale all
+    // three linear output channels together before the SDR/gainmap split.
+    if (u_luxStrength > 0.0 && u_basic == 0) {
+        highp float l = dot(sceneAcescg, vec3(0.2126,0.7152,0.0722));
+        highp float peak = max(outputLinear.x, max(outputLinear.y, outputLinear.z));
+        if (l > 0.5 && peak < 1.0) {
+            highp float p = 255.0 * (1.0 - 0.5/l);
+            int i = clamp(int(p), 0, 254);
+            highp float delta = mix(luxAt(i), luxAt(i+1), p - float(i));
+            outputLinear *= min(1.0 + u_luxStrength * delta, 1.0/max(peak,1.e-6));
+        }
+        highp float gain = luxTexture(scenePixel, dot(sceneAcescg,vec3(0.2722287,0.6740818,0.0536895)), peak);
+        outputLinear *= gain;
+        balancedRec2020 *= gain;
+    }
+#endif
     highp vec3 baseLinear = clamp(outputLinear, 0.0, 1.0);
     highp vec3 sdr = srgb_oetf(baseLinear);
     highp vec3 encoded = photoCube(sdr);

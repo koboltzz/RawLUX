@@ -26,8 +26,26 @@ data class ToneLookSettings(
     val acesContrast: Float = 1f,
     val acesSaturation: Float = 1f,
     /** Full OpenDRT v1.1.0 parameter set (used when the tone mapper is OpenDRT). */
-    val openDrt: OpenDrtSettings = OpenDrtSettings()
+    val openDrt: OpenDrtSettings = OpenDrtSettings(),
+    val ntrlExposureEv: Float = 0f,
+    val ntrlContrast: Float = 1f,
+    val ntrlSaturation: Float = 1f,
+    val ntrlHighlights: Float = 0f,
+    val ntrlShadows: Float = 0f,
+    val ntrlMidtones: Float = 0f,
+    val ntrlVibrance: Float = 0f,
+    val ntrlWhites: Float = 0f,
+    val ntrlBlacks: Float = 0f
 ) {
+    fun resetLegacy() = ToneLookSettings(openDrt = openDrt, ntrlExposureEv = ntrlExposureEv,
+        ntrlContrast = ntrlContrast, ntrlSaturation = ntrlSaturation,
+        ntrlHighlights = ntrlHighlights,
+        ntrlShadows = ntrlShadows,
+        ntrlMidtones = ntrlMidtones,
+        ntrlVibrance = ntrlVibrance,
+        ntrlWhites = ntrlWhites,
+        ntrlBlacks = ntrlBlacks)
+
     fun bounded(): ToneLookSettings {
         fun b(v: Float, lo: Float, hi: Float, d: Float) = v.takeIf(Float::isFinite)?.coerceIn(lo, hi) ?: d
         return ToneLookSettings(
@@ -35,7 +53,14 @@ data class ToneLookSettings(
             b(sigmoidWhite, 0.5f, 1f, 1f), b(sigmoidBlack, 0f, 0.02f, 0.000152f),
             b(sigmoidHue, 0f, 1f, 1f), b(sigmoidColorfulness, 0f, 2f, 1f),
             b(acesExposureEv, -2f, 2f, 0f), b(acesContrast, 0.5f, 1.5f, 1f), b(acesSaturation, 0f, 2f, 1f),
-            openDrt.bounded()
+            openDrt.bounded(),
+            b(ntrlExposureEv, -2f, 2f, 0f), b(ntrlContrast, 0.5f, 1.5f, 1f), b(ntrlSaturation, 0f, 2f, 1f),
+            b(ntrlHighlights,-1f,1f,0f),
+            b(ntrlShadows,-1f,1f,0f),
+            b(ntrlMidtones,-1f,1f,0f),
+            b(ntrlVibrance,-1f,1f,0f),
+            b(ntrlWhites,-1f,1f,0f),
+            b(ntrlBlacks,-1f,1f,0f)
         )
     }
 
@@ -44,6 +69,14 @@ data class ToneLookSettings(
             .putFloat(K_SW, it.sigmoidWhite).putFloat(K_SB, it.sigmoidBlack)
             .putFloat(K_SH, it.sigmoidHue).putFloat(K_SCF, it.sigmoidColorfulness)
             .putFloat(K_AE, it.acesExposureEv).putFloat(K_AC, it.acesContrast).putFloat(K_AS, it.acesSaturation)
+            .putFloat("tone_ntrl_ev", it.ntrlExposureEv).putFloat("tone_ntrl_contrast", it.ntrlContrast)
+            .putFloat("tone_ntrl_saturation", it.ntrlSaturation)
+            .putFloat("tone_ntrl_highlights",it.ntrlHighlights)
+            .putFloat("tone_ntrl_shadows",it.ntrlShadows)
+            .putFloat("tone_ntrl_midtones",it.ntrlMidtones)
+            .putFloat("tone_ntrl_vibrance",it.ntrlVibrance)
+            .putFloat("tone_ntrl_whites",it.ntrlWhites)
+            .putFloat("tone_ntrl_blacks",it.ntrlBlacks)
             .also { e -> it.openDrt.save(e) }
     }
 
@@ -65,7 +98,14 @@ data class ToneLookSettings(
                 p.getFloat(K_SW, d.sigmoidWhite), p.getFloat(K_SB, d.sigmoidBlack),
                 p.getFloat(K_SH, d.sigmoidHue), p.getFloat(K_SCF, d.sigmoidColorfulness),
                 p.getFloat(K_AE, d.acesExposureEv), p.getFloat(K_AC, d.acesContrast), p.getFloat(K_AS, d.acesSaturation),
-                OpenDrtSettings.load(p)
+                OpenDrtSettings.load(p), p.getFloat("tone_ntrl_ev", 0f),
+                p.getFloat("tone_ntrl_contrast", 1f), p.getFloat("tone_ntrl_saturation", 1f),
+                p.getFloat("tone_ntrl_highlights",0f),
+                p.getFloat("tone_ntrl_shadows",0f),
+                p.getFloat("tone_ntrl_midtones",0f),
+                p.getFloat("tone_ntrl_vibrance",0f),
+                p.getFloat("tone_ntrl_whites",0f),
+                p.getFloat("tone_ntrl_blacks",0f)
             ).bounded()
         }
     }
@@ -85,14 +125,19 @@ internal object ToneLook {
         val r = settings.resolvedForPlatform()
         val t = r.toneLook.bounded()
         val p = SigmoidDisplayTransform.Params.of(t)
+        val ntrl = r.toneMapper == PhotoToneMapper.NTRL
         val aces = r.toneMapper == PhotoToneMapper.ACES_2
         return floatArrayOf(
-            p.magnitude, p.paperExposure, p.filmFog, p.filmPower,
-            p.paperPower, t.sigmoidHue, t.sigmoidColorfulness,
+            // The six sigmoid lanes are unused by NTRL. Preserve lanes 7-10
+            // for shared headroom and the existing B27 three-control transform.
+            if (ntrl) t.ntrlHighlights else p.magnitude, if (ntrl) t.ntrlShadows else p.paperExposure,
+            if (ntrl) t.ntrlMidtones else p.filmFog, if (ntrl) t.ntrlVibrance else p.filmPower,
+            if (ntrl) t.ntrlWhites else p.paperPower, if (ntrl) t.ntrlBlacks else t.sigmoidHue,
+            t.sigmoidColorfulness,
             (ln(r.highlightHeadroom.toDouble()) / ln(2.0)).toFloat(),
-            if (aces) 2f.pow(t.acesExposureEv) else 1f,
-            if (aces) t.acesContrast else 1f,
-            if (aces) t.acesSaturation else 1f,
+            if (ntrl) 2f.pow(t.ntrlExposureEv) else if (aces) 2f.pow(t.acesExposureEv) else 1f,
+            if (ntrl) t.ntrlContrast else if (aces) t.acesContrast else 1f,
+            if (ntrl) t.ntrlSaturation else if (aces) t.acesSaturation else 1f,
             0f
         ) + OpenDrt.pack(t.openDrt)
     }
@@ -101,7 +146,7 @@ internal object ToneLook {
 
     /** CPU twin of tl_pre (scopes, meters, tests). */
     fun pre(rgb: FloatArray, settings: JpegOutputSettings): FloatArray =
-        pre(rgb, values(settings), settings.toneMapper == PhotoToneMapper.ACES_2)
+        pre(rgb, values(settings), settings.toneMapper == PhotoToneMapper.ACES_2 || settings.toneMapper == PhotoToneMapper.NTRL)
 
     /** [pre] with [values] already packed (hot loops such as the VF LUT bake). */
     fun pre(rgb: FloatArray, v: FloatArray, aces: Boolean): FloatArray {

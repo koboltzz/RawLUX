@@ -4,12 +4,9 @@
 package com.matthew.rawlens
 
 import android.view.View
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
-import com.matthew.rawlens.MainActivity.Companion.DEFAULT_RAW_ZSL_FRAME_COUNT
-import com.matthew.rawlens.MainActivity.Companion.KEY_RAW_ZSL_FRAME_COUNT
 
 /**
  * Settings -> Merge: every burst-merge engine in one place (MFSR, LK-R,
@@ -20,51 +17,46 @@ internal fun MainActivity.showMergeSettings(p: SettingsPage) {
     val content = p.content
     fun sectionTitle(text: String): TextView = p.kit.sectionTitle(text)
     fun sectionDesc(text: String): TextView = p.kit.sectionDesc(text)
-    fun settingsButton(label: String, active: Boolean = false): Button = p.kit.settingsButton(label, active)
     fun settingsCheck(label: String, checked: Boolean): SettingsSwitch = p.kit.settingsCheck(label, checked)
     val mergeTab = p.tabs[5]
         content.removeAllViews()
+        val labPrefs = LkrTuning.prefs(this)
+        content.addView(sectionTitle("LK-R image quality"))
+        content.addView(p.kit.luxSwitch("Local noise reduction",
+            "Smooths noise in flat shadows before tone mapping. Fine textures may soften. " +
+                "Requires LK-R denoising and at least two similarly exposed frames.",
+            labPrefs.getBoolean(LuxDiskQueue.LOCAL, false)) { enabled ->
+            labPrefs.edit().putBoolean(LuxDiskQueue.LOCAL, enabled).apply()
+        })
         content.addView(sectionTitle("RawLUX · Last LK-R merge"))
-        val status = getSharedPreferences(X9uBurst.RECEIPT_STORE, android.content.Context.MODE_PRIVATE)
-        content.addView(sectionDesc(
-            status.getString("last", null) ?: "Take an LK-R photo to check the actual exposure steps."
-        ))
-        content.addView(sectionDesc("RAW frames used / received. Input span runs from the first retained exposure start to the last end. Exposure sum adds shutter times. Neither includes processing."))
-        status.getString("summary", null)?.let { summary ->
-            content.addView(TextView(this).apply {
-                text = summary
-                setTextColor(getColor(R.color.text_primary))
-            })
+        if (!LuxLensMeasurements.enabled(labPrefs)) {
+            content.addView(sectionDesc("Turn on Performance diagnostics in Debug before taking a photo to see the last LK-R merge report."))
+        } else {
+            val status = getSharedPreferences(X9uBurst.RECEIPT_STORE, android.content.Context.MODE_PRIVATE)
+            content.addView(sectionDesc(
+                status.getString("last", null) ?: "Take an LK-R photo to check the actual exposure steps."
+            ))
+            content.addView(sectionDesc("Capture span covers all received frames from the first exposure start to the last exposure end. Longest start interval measures the largest spacing between consecutive starts. Input span and exposure sum cover only frames used for merging. All exclude processing time."))
+            status.getString("summary", null)?.let { summary ->
+                content.addView(TextView(this).apply {
+                    text = summary
+                    setTextColor(getColor(R.color.text_primary))
+                })
+            }
         }
         content.addView(sectionTitle("RawLUX · LK-R"))
-        val labPrefs = LkrTuning.prefs(this)
-        content.addView(p.kit.luxSwitch("Auto Highlights only",
-            "At ISO ${LuxAutoBracket.ISO} or higher, use short and normal exposures to reduce motion blur. " +
-                "Your selected bracket returns in brighter light. Off stays off.",
-            labPrefs.getBoolean(LuxAutoBracket.KEY, false)) { checked ->
-            labPrefs.edit().putBoolean(LuxAutoBracket.KEY, checked).apply()
-        })
-        content.addView(p.kit.luxSwitch("Battery saver", LuxMergeTiming.read(this),
-            labPrefs.getBoolean(X9uPolicy.SAVER, false)) { checked ->
-            labPrefs.edit().putBoolean(X9uPolicy.SAVER, checked).apply()
-        })
-        content.addView(sectionDesc("Off uses up to three workers. On uses one with 3 ms pauses between tiles. " +
-            "JPEG filters use up to four CPU threads when off and one when on. " +
-            "Changes apply to the next merge. After at least three comparable single shots with each setting, " +
-            "the example switches to median merge times for the latest setup. The assumed 25% power drop " +
-            "is illustrative. Actual battery use can go up or down."))
-        content.addView(p.kit.luxSwitch("Less ghosting in S mode",
-            "Shutter priority (S) uses up to 3 frames to reduce motion artifacts. Fewer frames can mean more noise.",
+        content.addView(p.kit.luxSwitch("Less ghosting in Shutter Mode",
+            "Use up to 3 frames to reduce motion artifacts. Fewer frames can mean more noise.",
             labPrefs.getBoolean(Lucid.SHORT_S, true)) { checked ->
             labPrefs.edit().putBoolean(Lucid.SHORT_S, checked).apply()
         })
-        content.addView(sectionDesc("Shutter priority (S) keeps a separate resolution and zoom. " +
-            "All frames in S use the selected shutter speed without HDR bracketing."))
-        content.addView(sectionDesc("Queue up to eight LK-R photos and 48 frames total, including two bursts of 24. " +
-            "Wait until the shutter lights up after each burst. Requires free memory and storage with Keep source burst off."))
+        content.addView(sectionDesc("Shutter Mode saves its own resolution and RAW Crop settings. " +
+            "Every frame uses the selected shutter speed without HDR bracketing."))
+        content.addView(sectionDesc("LK-R processes photos in the background. Take the next photo when the shutter lights up. " +
+            "Longer bursts, low memory or limited storage can make you wait longer."))
         content.addView(sectionTitle("MFSR"))
         content.addView(sectionDesc(
-            "Auto, Program and Manual capture a fresh burst; ZSL merges buffered frames. " +
+            "Auto Mode, Program Mode and Manual Mode capture a fresh burst. ZSL Mode merges buffered frames. " +
                 "Wronski supplement S.3 high-frequency artefact rejection for the " +
                 "sharp merge (live tile and offline merges). S.3 off gives 1:1 " +
                 "parity with the IPOL reference, which has no S.3."
@@ -247,30 +239,6 @@ internal fun MainActivity.showMergeSettings(p: SettingsPage) {
             }
         })
         content.addView(sectionDesc("Rebuilds blown lamps, bulbs and sky from the neighbouring unclipped colour. Off keeps the old neutral white."))
-        content.addView(settingsButton("Highlight protection (EV)").apply {
-            fun count() = mfsrSettings.copy(engine = MfsrEngine.LKR).activeFrameCount(
-                lensPreferences().getInt(KEY_RAW_ZSL_FRAME_COUNT, DEFAULT_RAW_ZSL_FRAME_COUNT))
-            fun refresh() {
-                val label = LucidHdrText.of(mfsrSettings.lkrHdr, count())
-                text = "Highlight protection (EV): " + label.full
-            }
-            refresh()
-            setOnClickListener {
-                this@showMergeSettings.chooseLucidHdr(mfsrSettings.lkrHdr, count()) { picked ->
-                    if (applyMfsrSettings(mfsrSettings.copy(lkrHdr = picked))) refresh()
-                }
-            }
-        })
-        content.addView(sectionDesc(
-            "Balanced (±2 EV) groups the bright and dark frames first in P and A. Six frames use +2, -2 and four normal exposures. " +
-                "At 24 frames, four are bright and four are dark. Strong replaces half the dark frames " +
-                "(rounded up) with -3 EV to retain more highlight detail, subject to sensor limits. " +
-                "Hold steady throughout. The merge report lists reference frames first.\n\n" +
-                "Maximum uses -3 and -6 EV for very bright lights, plus +1.5 EV when it fits. " +
-                "Auto checks for clipping in ZSL only. Off keeps the same exposure throughout the merge. " +
-                "Use P or A for a fresh bracket, or ZSL for a buffered bracket. " +
-                "Use at least four frames for both sides. Flash and single-frame RAW modes are excluded."
-        ))
         content.addView(settingsCheck("Burst around shutter press", mfsrSettings.lkrMiddleReference).apply {
             setOnCheckedChangeListener { _, checked ->
                 if (checked != mfsrSettings.lkrMiddleReference &&
@@ -304,7 +272,7 @@ internal fun MainActivity.showMergeSettings(p: SettingsPage) {
                 "sets how hard the frames are merged: higher is cleaner on still scenes but " +
                 "can ghost on motion. Auto strength picks it from the measured noise and " +
                 "motion and ignores the slider.\n\n" +
-                "Auto, Program and Manual capture a fresh burst; ZSL merges the frames " +
+                "Auto Mode, Program Mode and Manual Mode capture a fresh burst. ZSL Mode merges the frames " +
                 "already buffered."
         ))
         fun strengthRowText(value: Float): String =

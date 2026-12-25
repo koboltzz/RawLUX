@@ -1,6 +1,6 @@
-# Building RawLUX R1.0
+# Building RawLUX R2.0
 
-This release is based on [RawLens 2.4.67 at eeceb22](https://github.com/matthew777777/RawLens/tree/eeceb22dd2711987f4add65ef036a5b52c975c85). Use the project root for all commands. The Android package is `app.rawlux.r1_0`, version name `R1.0` and version code `10000`. The original `com.matthew.rawlens` namespace keeps the existing JNI bindings.
+This release is based on [RawLens 2.4.67 at eeceb22](https://github.com/matthew777777/RawLens/tree/eeceb22dd2711987f4add65ef036a5b52c975c85). Use the project root for all commands. The Android package is `app.rawlux.r2_0`, version name `R2.0` and version code `20000`. The original `com.matthew.rawlens` namespace keeps the existing JNI bindings.
 
 ## Build and test
 
@@ -14,13 +14,17 @@ The unsigned APK appears in `app/build/outputs/apk/github/release/`. The JVM tes
 
 ## Native modules
 
-Gradle packages the libraries in [app/lib/arm64-v8a](app/lib/arm64-v8a). Forty of these come from the [upstream ARM64 release](https://github.com/matthew777777/RawLens/releases/tag/2.4.67). The original ARM64 APK has SHA-256 `4cc4b188137cab0c6688365a678d4c94f458f1d505f05d4856631add377c9bfe`.
+Gradle packages the libraries in [app/lib/arm64-v8a](app/lib/arm64-v8a). The base libraries come from the [upstream ARM64 release](https://github.com/matthew777777/RawLens/releases/tag/2.4.67). The original ARM64 APK has SHA-256 `4cc4b188137cab0c6688365a678d4c94f458f1d505f05d4856631add377c9bfe`.
 
-The two RawLUX modules are `libx9uresidual.so` for residual and JPEG filtering and `liblkrpipeline.so` for LK-R scheduling and progress. To rebuild both on x86-64 Linux, install the Android NDK r27, CMake and Ninja. Run these commands before the Gradle build.
+The following scripts rebuild the RawLUX residual and JPEG filters, motion analysis, preview and peaking modules and LK-R pipeline on x86-64 Linux. Install Android NDK r27d, CMake and Ninja. Run them before the Gradle build. The optional Python command regenerates the packed NTRL table from the included RAWR source.
 
 ```sh
-export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+python3 validation/R1.1-B27/make_lut.py
 sh app/native/compile.sh
+sh app/native/build-motion.sh
+sh app/native/build-preview.sh
+sh app/native/build-peaking.sh
 sh app/native/build-lkr.sh
 ```
 
@@ -56,4 +60,4 @@ See [NOTICE.md](NOTICE.md) for attribution and [LICENSES](LICENSES) for license 
 
 ## Device checks
 
-Confirm lens discovery and RAW sizes on the target firmware. Take a six-frame burst in P, inspect the last merge report and switch to the gallery during a queued job. Check that the output and progress agree. JVM tests cannot establish camera timing, thermals, image quality or background behavior on a specific phone.
+Confirm lens discovery and RAW sizes on the target firmware. Take an eight-frame burst in Program Mode, inspect the last merge report and switch to the gallery during a queued job. Check that the output and progress agree. JVM tests cannot establish camera timing, thermals, image quality or background behavior on a specific phone.

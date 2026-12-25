@@ -13,7 +13,11 @@ class SettingsBackupTest {
     private val vendorKeys = "rawlens_vendor_keys"
 
     @Test fun knownStoresCoverAllPrefsFiles() {
-        assertEquals(setOf(main, dng, ae, vendorKeys, VirtualLensStore.PREFS_NAME), SettingsBackup.KNOWN_STORES)
+        assertEquals(setOf(main, dng, ae, vendorKeys, VirtualLensStore.PREFS_NAME,
+        "rawlens_raw_size", "rawlens_raw_format",
+        "rawlens_extended_shutter", "oppo_native_fullres", "qualcomm_quad_res",
+        "xiaomi_ultra_raw50", "raw_reader_usage", "photo_lut", "encoded_video_monitor",
+        "offline_merge_export", "develop_queue_look"), SettingsBackup.KNOWN_STORES)
     }
 
     @Test fun roundTripsAllValueTypes() {

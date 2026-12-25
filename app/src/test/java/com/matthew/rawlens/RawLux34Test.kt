@@ -4,7 +4,7 @@ package com.matthew.rawlens
 import org.junit.Assert.*
 import org.junit.Test
 
-class RawLuxChromaTest {
+class RawLux34Test {
     @Test fun upperRangeRequiresHighIsoAndUpperSliderValues() {
         for (iso in listOf(null, 50,400,800,1600,3200,6400,8000,12800,16000,25000)) {
             for (step in 0..75) assertTrue(LuxJpeg(step).strengths(iso)[1] <= .75f)

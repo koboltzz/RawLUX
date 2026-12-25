@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** One bounded monitor per active merge; survives Activity teardown with the merge. */
-internal class LkrMergeDiagnostics(context: Context) : AutoCloseable {
+internal class LkrMergeDiagnostics(context: Context, private val active: () -> Boolean) : AutoCloseable {
     private val power = context.applicationContext.getSystemService(PowerManager::class.java)
     private val packageName = context.packageName
     private val started = SystemClock.elapsedRealtime()
@@ -25,10 +25,14 @@ internal class LkrMergeDiagnostics(context: Context) : AutoCloseable {
 
     init {
         sample("start")
-        monitor.scheduleWithFixedDelay({ sample("running") }, 10, 10, TimeUnit.SECONDS)
+        if (!monitor.isShutdown) monitor.scheduleWithFixedDelay({ sample("running") }, 10, 10, TimeUnit.SECONDS)
     }
 
     private fun sample(phase: String) {
+        if (!active()) {
+            monitor.shutdown()
+            return
+        }
         // Diagnostics must never interrupt processing, including restricted /proc on OEM ROMs.
         runCatching {
             val info = ActivityManager.RunningAppProcessInfo()

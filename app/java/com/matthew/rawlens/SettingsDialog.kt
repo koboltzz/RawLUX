@@ -76,7 +76,7 @@ internal fun MainActivity.pauseCameraForSettings() {
     }
 }
 
-internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
+internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT, openBackup: Boolean = false) {
     settingsDialog?.dismiss()
     fun selectableBackground(borderless: Boolean): Int = android.util.TypedValue().also {
         theme.resolveAttribute(
@@ -115,19 +115,41 @@ internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
     container.addView(header, LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+    val search = EditText(this).apply {
+        hint = "Search settings"
+        setSingleLine()
+        setTextColor(getColor(R.color.text_primary))
+        setHintTextColor(getColor(R.color.text_secondary))
+        textSize = 16f
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(getColor(R.color.accent_soft))
+        }
+        setPadding(dp(18), dp(10), dp(18), dp(10))
+        minimumHeight = dp(48)
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+    header.isFocusableInTouchMode = true
+    header.requestFocus()
+    container.addView(search, LinearLayout.LayoutParams(-1,-2).apply {
+        setMargins(dp(4),dp(6),dp(4),dp(6))
+    })
+
     // Name and one-line summary per page, in page-index order.
     val pageInfo = listOf(
-        "General" to "RAW capture, viewfinder, location, backup & restore",
-        "Photo" to "File format, photo output and DNG tools",
+        "General" to "Battery saver, CRAW Live, viewfinder, RAW capture, backup & restore",
+        "Photo" to "Photo LUT, tone mapping and DNG tools",
         "Video" to "RAW and encoded video, audio, stabilization, monitoring",
-        "Exposure controls" to "Shutter range, white balance, HDR and bracketing",
-        "Burst" to "Zero shutter lag, gyro sidecars, offline merges",
-        "Merge" to "HDR+, MFSR and LK-R burst merges",
+        "Exposure controls" to "Auto Highlight, EV brackets, shutter and white balance",
+        "Burst" to "Frames per photo, ZSL Mode, offline merges",
+        "Merge" to "Local noise reduction, LK-R, MFSR and HDR+",
         "Details" to "RAW denoise (classic or network), capture sharpening",
         "Lenses" to "",
-        "Debug" to "App log, camera diagnostics, debug frames",
+        "Debug" to "Gyro-assisted sharpness, Motion deblur, diagnostics and logs",
         "About" to "Version, licences, updates",
-        "JPEG options" to "Quality, chroma sampling, Ultra HDR, denoise and sharpening",
+        "JPEG options" to "JPEG or JPEG XL, quality, color, HDR and finishing",
         "Program AE by lens" to "Set brightness, metering, ISO and shutter limits for each lens",
     )
     val pageIcons = listOf(
@@ -216,6 +238,8 @@ internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
     var currentTab = SETTINGS_ROOT
     val page = SettingsPage(content, kit, ::markActive, allTabs)
     page.dialog = dialog
+    // Read the active stream before Pause camera in Settings clears the stats.
+    page.preview = LuxPreviewMenu.capture(this)
     fun showGeneralTab() = showGeneralSettings(page)
     lateinit var goTab: (Int) -> Unit
     lateinit var photoTab: PhotoSettingsTab
@@ -265,12 +289,54 @@ internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
     // Opened straight onto a page (swipe from the camera, video/shutter priority page): back from
     // that page returns to the camera in one step instead of detouring via the list.
     val directTab = if (initialTab != SETTINGS_ROOT && initialTab != SETTINGS_LENSES_TAB) initialTab else null
+    fun openMatch(hit:LuxSettingsSearch.Hit) {
+        getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            ?.hideSoftInputFromWindow(search.windowToken,0)
+        search.clearFocus()
+        goTab(hit.page)
+        if (hit.section || hit.page == SETTINGS_LENSES_TAB) return
+        var item = LuxSettingsSearch.locate(content,hit)
+        if (item == null) for ((name,body) in kit.subPages) {
+            item = LuxSettingsSearch.locate(body,hit)
+            if (item != null) {
+                kit.openSubPage?.invoke(name,body)
+                break
+            }
+        }
+        val row = item
+        if (row == null) {
+            android.widget.Toast.makeText(this, "This option depends on your lens, format or mode.",
+                android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        settingsScroll.post {
+            if (row.isShown && currentTab == hit.page) {
+                val r = Rect()
+                row.getDrawingRect(r)
+                settingsScroll.offsetDescendantRectToMyCoords(row,r)
+                settingsScroll.scrollTo(0,(r.top-dp(42)).coerceAtLeast(0))
+                row.animate().alpha(.35f).setDuration(120).withEndAction {
+                    row.animate().alpha(if (row.isEnabled) 1f else .45f).setDuration(320).start()
+                }.start()
+            }
+        }
+    }
     /** Category list: grouped cards, a row per page with its icon, name and summary. */
     fun showRoot() {
         rawZslSettingsStatus = null
         sidecarSettingsStatus = null
         content.removeAllViews()
         titleView.text = "Settings"
+        if (search.text.isNotBlank()) {
+            val hits = LuxSettingsSearch.find(search.text.toString(),pageInfo.map { it.first })
+
+            content.addView(kit.sectionTitle(if (hits.isEmpty()) "No matching settings" else "Results"))
+            hits.forEach { hit ->
+                content.addView(kit.navRow(hit.title, if (hit.section) null else pageInfo[hit.page].first,
+                    pageIcons[hit.page]) { openMatch(hit) })
+            }
+            return
+        }
         pageGroups.forEach { (group, pages) ->
             content.addView(kit.sectionTitle(group))
             pages.forEach { index ->
@@ -299,6 +365,7 @@ internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
                 pageScrollY = 0
             }
             currentTab = target
+            search.visibility = if(target==SETTINGS_ROOT) View.VISIBLE else View.GONE
             val inset = if (target == SETTINGS_ROOT) 0 else dp(16)
             content.setPadding(inset, 0, inset, dp(24))
             if (target == SETTINGS_ROOT) showRoot() else tabPages[target]()
@@ -310,21 +377,35 @@ internal fun MainActivity.showSettings(initialTab: Int = SETTINGS_ROOT) {
     }
     // One back rule everywhere: a sub-page returns to its page, a page to the list,
     // and the list closes Settings.
+    search.addTextChangedListener(object: android.text.TextWatcher {
+        override fun afterTextChanged(s: android.text.Editable?) {
+            if(currentTab==SETTINGS_ROOT) {
+                showRoot()
+                settingsScroll.scrollTo(0,0)
+            }
+        }
+        override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
+        override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {}
+    })
     fun goBack() {
         when {
             subTitle != null -> closeSubPage()
+            currentTab == SETTINGS_ROOT && search.text.isNotEmpty() -> search.text.clear()
             currentTab == SETTINGS_ROOT || currentTab == directTab -> dialog.dismiss()
             else -> goTab(SETTINGS_ROOT)
         }
     }
     backButton.setOnClickListener { goBack() }
     dialog.setOnKeyListener { _, keyCode, event ->
-        if (keyCode == KeyEvent.KEYCODE_BACK && (currentTab != SETTINGS_ROOT || subTitle != null)) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && (currentTab != SETTINGS_ROOT || subTitle != null || search.text.isNotEmpty())) {
             if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) goBack()
             true
         } else false
     }
     goTab(if (initialTab == SETTINGS_LENSES_TAB) SETTINGS_ROOT else initialTab)
+    if (openBackup) kit.subPages[LuxMigration.BACKUP_PAGE]?.let { body ->
+        kit.openSubPage?.invoke(LuxMigration.BACKUP_PAGE, body)
+    }
     settingsDialog = dialog
     // Settings covers the viewfinder, so close the camera while it is open (battery).
     // A recording keeps the camera: the recorder owns it.

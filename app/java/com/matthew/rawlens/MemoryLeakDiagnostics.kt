@@ -54,6 +54,16 @@ object MemoryLeakDiagnostics {
 
     private val histories = ConcurrentHashMap<String, ArrayDeque<Sample>>()
     @Volatile private var periodicThread: Thread? = null
+    @Volatile var collecting = false
+        private set
+
+    fun configure(enabled: Boolean) {
+        collecting = enabled
+        if (enabled) startPeriodic() else {
+            stopPeriodic()
+            histories.clear()
+        }
+    }
 
     fun glTextureAllocated(bytes: Long) {
         liveTextureCount.incrementAndGet()
@@ -103,6 +113,7 @@ object MemoryLeakDiagnostics {
      */
     @Synchronized
     fun startPeriodic(label: String = "periodic", intervalMs: Long = PERIODIC_INTERVAL_MS) {
+        if (!collecting) return
         if (periodicThread != null) return
         periodicThread = Thread({
             while (!Thread.currentThread().isInterrupted) {
@@ -127,6 +138,7 @@ object MemoryLeakDiagnostics {
      * a suspected jank source, so lifecycle and record-start probes must use this.
      */
     fun sampleAsync(label: String, extra: String? = null) {
+        if (!collecting) return
         Thread({ runCatching { sample(label, extra = extra) } }, "rawlens-mem-diag").apply {
             isDaemon = true
             start()
@@ -138,6 +150,7 @@ object MemoryLeakDiagnostics {
      * (no PSS reads), so it is safe to call on the UI thread when backgrounding the app.
      */
     fun dumpReport() {
+        if (!collecting) return
         val counters = countersForTest()
         Log.i(TAG, "REPORT live glTex=${counters.textureCount}/${mb(counters.textureBytes)}MB " +
             "glProg=${counters.programCount} fbo=${counters.framebufferCount} " +
@@ -162,6 +175,7 @@ object MemoryLeakDiagnostics {
         expectNativeReleased: Boolean = false,
         extra: String? = null
     ) {
+        if (!collecting) return
         val runtime = Runtime.getRuntime()
         val javaUsed = runtime.totalMemory() - runtime.freeMemory()
         val nativeAllocated = Debug.getNativeHeapAllocatedSize()
@@ -266,6 +280,7 @@ object MemoryLeakDiagnostics {
             )
         }
 
+        if (!collecting) return
         val history = histories.getOrPut(label) { ArrayDeque(HISTORY) }
         synchronized(history) {
             if (history.size == HISTORY) history.removeFirst()

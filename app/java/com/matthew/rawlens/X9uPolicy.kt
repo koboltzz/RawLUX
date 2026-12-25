@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RawLUX camera changes, 2026-12-22
+// X9U.2, 2026-12-22
 package com.matthew.rawlens
 
 import kotlin.math.log2
@@ -8,7 +8,6 @@ import kotlin.math.sqrt
 internal object X9uPolicy {
     const val SAVER = "x9u_battery_saver"
     const val CHROMA = "x9u_high_iso_chroma"
-    const val MAX_PHOTOS = 8
     const val MIB = 1024L * 1024L
     const val RESERVE = 512 * MIB
 
@@ -52,20 +51,27 @@ internal object X9uPolicy {
         plan(saver, thermal, cores, ram, scale, frames).requested
 
     /** CPU-only finishing is separate from the Vulkan tile workers. */
-    fun jpegThreads(saver: Boolean, thermal: Int?, cores: Int, ram: Long?, pixels: Long): Int =
+    fun jpegPlan(saver: Boolean, thermal: Int?, cores: Int, ram: Long?, pixels: Long): Plan =
         when {
-            pixels < 1_000_000L || saver || thermal == null || thermal >= 3 || cores < 4 ||
-                ram == null || ram < RESERVE -> 1
-            thermal >= 2 || cores < 6 || ram < 1024 * MIB -> 2
-            thermal == 1 || cores < 8 -> 3
-            else -> 4
+            pixels < 1_000_000L -> Plan(1, "small")
+            saver -> Plan(1, "saver")
+            thermal == null -> Plan(1, "no_temperature")
+            thermal >= 3 -> Plan(1, "hot")
+            cores < 4 -> Plan(1, "cores")
+            ram == null -> Plan(1, "no_memory_status")
+            // A second finishing band is small compared with staging a full
+            // RAW. Keep a safe margin and do not change the queue reserve.
+            ram < RESERVE && pixels in 12_000_000L..55_000_000L &&
+                ram >= 384*MIB && thermal <= 1 && cores >= 6 -> Plan(2, "large_photo")
+            ram < RESERVE -> Plan(1, "memory")
+            thermal >= 2 -> Plan(2, "warm")
+            cores < 6 -> Plan(2, "cores")
+            ram < 1024*MIB -> Plan(2, "memory")
+            thermal == 1 -> Plan(3, "mild")
+            cores < 8 -> Plan(3, "cores")
+            else -> Plan(4, "full")
         }
 
-    // Only the active merge needs a full working set. Waiting jobs may be file-backed.
-    fun limit(ramLimit: Int, ram: Long?, disk: Long, input: Long): Int {
-        if (input <= 0 || ram == null) return ramLimit.coerceIn(1, MAX_PHOTOS)
-        if (ram < RESERVE + input) return 1
-        if (disk < RESERVE + input + input / 4) return ramLimit.coerceIn(1, MAX_PHOTOS)
-        return MAX_PHOTOS
-    }
+    fun jpegThreads(saver: Boolean, thermal: Int?, cores: Int, ram: Long?, pixels: Long) =
+        jpegPlan(saver, thermal, cores, ram, pixels).requested
 }

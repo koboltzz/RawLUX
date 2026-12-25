@@ -215,14 +215,18 @@ internal class BurstMergeRunner(private val appContext: Context) {
         listener: Listener
     ): Completed {
         val captureId = take.lastModified()
+        val finishing = LuxJpeg.read(appContext)
+        val times = LuxLensMeasurements.begin(LkrTuning.prefs(appContext))
+        val colorReference = if (format.includesJpeg && inputs.developedFormat == DevelopedFormat.JPEG)
+            LuxColorReference(finishing, times != null) else null
         val merged = AdpfHint.boosted(appContext) { LkrMerge.mergeDecoded(appContext, frames,
-            LkrMerge.Settings(network = inputs.mfsr.lkrNetwork, npuDenoise = inputs.mfsr.lkrNpuDenoise, noPrior = inputs.mfsr.lkrNoPrior, highlightRecovery = inputs.mfsr.lkrHighlightRecovery, denoiseStrength = inputs.mfsr.lkrDenoiseStrength, dctPrior = inputs.mfsr.lkrDctPrior, tuning = LkrTuning.overrides(appContext),
+            LkrMerge.Settings(times = times, colorReference = colorReference, network = inputs.mfsr.lkrNetwork, npuDenoise = inputs.mfsr.lkrNpuDenoise, noPrior = inputs.mfsr.lkrNoPrior, highlightRecovery = inputs.mfsr.lkrHighlightRecovery, denoiseStrength = inputs.mfsr.lkrDenoiseStrength, dctPrior = inputs.mfsr.lkrDctPrior, tuning = LkrTuning.overrides(appContext),
                 zoom = inputs.mfsr.lkrZoom, fullRes = inputs.mfsr.lkrFullRes)) }
             ?: throw IllegalStateException("LK-R merge failed")
         try {
             reportSaving(listener, t0, take, merged.width, merged.height, format, Method.LKR)
             val provenance = sharpMergeProvenance(merged, inputs.mfsr.copy(engine = MfsrEngine.LKR), frames.size,
-                frames.map { it.metadata }, "first frame of sampled burst")
+                frames.map { it.metadata }, "first frame of sampled burst", diagnostics = times != null)
             val outputMetadata = merged.refMetadata.let {
                 it.copy(exifOrientation = inputs.rotation.applyTo(it.exifOrientation))
             }
@@ -245,11 +249,15 @@ internal class BurstMergeRunner(private val appContext: Context) {
                     outputs += JxlSaver(appContext).save(developed, outputMetadata, null,
                         captureTimeMillis = captureId, burstFrames = frames.size, typeSuffix = CaptureFileNames.TYPE_LKR)
                 } else {
+                    // DNG is already complete and both output layers still share this input.
+                    colorReference?.protect(merged.rgb, merged.width, merged.height)
                     val developed = developer.developMfsrJpeg(merged.rgb, merged.width, merged.height,
                         outputMetadata, RawDevelopmentSettings(denoise = inputs.denoise), inputs.jpeg, hdrWhite = if (merged.hdrBracket) merged.hdrWhite else 1f)
                     try {
-                        outputs += JpegSaver(appContext).save(developed, outputMetadata, null,
+                        merged.release()
+                        outputs += JpegSaver(appContext, times).save(developed, outputMetadata, null,
                             captureTimeMillis = captureId, burstFrames = frames.size, typeSuffix = CaptureFileNames.TYPE_LKR, gps = null,
+                            finishing = finishing, colorReference = colorReference,
                             description = LinearRgbDngWriter.provenanceBlock(provenance))
                     } finally {
                         developed.bitmap.recycle()

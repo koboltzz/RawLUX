@@ -416,8 +416,7 @@ object HotPixelMap {
             val pendingKey = "${key}_pending"
             val pending = lookup(pendingKey)?.takeIf { it.width == first.width && it.height == first.height }
             val promoted = if (pending == null) IntArray(0) else fresh.filter { pending.isDefect(it) }.toIntArray()
-            val stillPending = (pending?.indices?.filter { it.toLong() !in promoted.asSequence().map(Int::toLong).toSet() }
-                .orEmpty() + fresh.filter { pending?.isDefect(it) != true }).distinct().sorted().takeLast(MAX_PENDING)
+            val stillPending = nextPending(pending, fresh, promoted)
             save(pendingKey, Entry(first.width, first.height, period, stillPending.toIntArray()))
             if (promoted.isNotEmpty()) merge(key, first.width, first.height, period, promoted)
             Log.i(LOG_TAG, "burst $key: ${fresh.size} new, ${promoted.size} saved to map")
@@ -425,6 +424,13 @@ object HotPixelMap {
         Log.i(LOG_TAG, "burst hot pixels $key: ${fresh.size} patched from ${use.size} frames in " +
             "${android.os.SystemClock.elapsedRealtime() - t0} ms")
         return fresh.size
+    }
+
+    // Build the lookup once per burst, rather than once per pending defect.
+    internal fun nextPending(pending: Entry?, fresh: IntArray, promoted: IntArray): List<Int> {
+        val known = promoted.toHashSet()
+        return (pending?.indices?.filterNot { it in known }.orEmpty() +
+            fresh.filter { pending?.isDefect(it) != true }).distinct().sorted().takeLast(MAX_PENDING)
     }
 
     private const val MAX_LEARN_FRAMES = 4

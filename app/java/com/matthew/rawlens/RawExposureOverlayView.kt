@@ -13,6 +13,7 @@ class RawExposureOverlayView @JvmOverloads constructor(context: Context, attrs: 
     internal var settings = RawExposureAssistSettings()
         set(value) { field = value; clear(); visibility = if (value.enabled) VISIBLE else GONE }
     internal var onMeterReading: ((RawSpotReading?, RawAverageReading?) -> Unit)? = null
+    internal var liveCover: (() -> RectF?)? = null
     var contentTransform: RectF? = null
         set(value) { field = value; invalidate() }
     private var frame: RawExposureAssistFrame? = null
@@ -77,7 +78,7 @@ class RawExposureOverlayView @JvmOverloads constructor(context: Context, attrs: 
         super.onDraw(canvas)
         val f = frame ?: return
         if (!settings.enabled || width <= 0 || height <= 0 || SystemClock.elapsedRealtime() - f.sampledAtElapsedMs >= STALE_MS) return
-        var cover = contentTransform ?: RectF(0f, 0f, width.toFloat(), height.toFloat())
+        var cover = liveCover?.invoke() ?: contentTransform ?: RectF(0f, 0f, width.toFloat(), height.toFloat())
         val record = FocusPeakingGeometry.monitorRects(f.frameWidth, f.frameHeight, f.rotation, f.mirrored,
             f.monitorCrop, width, height)
         val save = canvas.save()

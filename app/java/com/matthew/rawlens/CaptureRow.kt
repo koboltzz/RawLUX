@@ -13,6 +13,7 @@ internal data class CaptureSpacing(
     val ring: Int, val inner: Int, val dial: Int, val face: Int,
     val near: Float, val far: Float
 ) {
+    val shutterClearance: Float get() = near - .5f*(ring+inner)
     fun offset(index: Int): Float = when(index) {
         0 -> -far
         1 -> -near
@@ -42,6 +43,7 @@ internal data class CaptureSpacing(
  * resolution button keeps its slot. Preserve the same axis in narrow windows. */
 class CaptureRow(context: Context, attrs: AttributeSet) : LinearLayout(context, attrs) {
     private lateinit var spacing: CaptureSpacing
+    val shutterClearance: Float get() = spacing.shutterClearance
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val compact = (getChildAt(0) as CaptureThumbnail).compact

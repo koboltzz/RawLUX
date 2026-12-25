@@ -7,6 +7,8 @@ import android.content.Context
 internal object ProcessingWork {
     private var jobs = 0
 
+    @Synchronized fun active() = jobs > 0
+
     @Synchronized fun begin(context: Context) {
         if (jobs++ == 0) {
             try {

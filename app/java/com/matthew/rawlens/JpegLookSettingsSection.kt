@@ -52,6 +52,7 @@ internal class JpegLookSettingsSection(
             host.showPhotoLutSettings()
         })
         if (cameraOnly && !jpegOnly) kit.content.addView(kit.sectionDesc("Use a display-referred 3D .cube with the photo output color space. JPEG and JPEG XL save the look. DNG uses it in the viewfinder."))
+        var profileButton: Button? = null
         fun applyJpegOutputSettings(settings: JpegOutputSettings): Boolean {
             val resolved = settings.resolvedForPlatform()
             if (!host.applyPhotoOutputSettings(resolved)) {
@@ -59,6 +60,7 @@ internal class JpegLookSettingsSection(
                 return false
             }
             currentJpegSettings = resolved
+            profileButton?.text = "AgX profile · " + X9uDefaults.profileName(resolved)
             host.lensPreferences().edit()
                 .putString(ActiveDLighting.PREFERENCE_KEY, resolved.activeDLighting.name)
                 .putBoolean(MainActivity.KEY_JPEG_ULTRA_HDR, resolved.ultraHdr)
@@ -79,6 +81,7 @@ internal class JpegLookSettingsSection(
                 .putFloat(MainActivity.KEY_JPEG_AGX_SHADOW_EV, resolved.agxShadowEv)
                 .putFloat(MainActivity.KEY_JPEG_AGX_HIGHLIGHT_EV, resolved.agxHighlightEv)
                 .putFloat(MainActivity.KEY_JPEG_AGX_GAMUT, resolved.agxGamutCompression)
+                .putBoolean(LuxAutoHighlight.ADAPTIVE, resolved.adaptiveHighlights)
                 .putBoolean(MainActivity.KEY_JPEG_ADAPTIVE_EXPOSURE, resolved.adaptiveExposureAuto)
                 .putFloat(MainActivity.KEY_JPEG_ADAPTIVE_PROGRAM, resolved.adaptiveExposureProgramStrength)
                 .putFloat(MainActivity.KEY_JPEG_HIGHLIGHT_HEADROOM, resolved.highlightHeadroom)
@@ -182,13 +185,20 @@ internal class JpegLookSettingsSection(
             kit.content.addView(kit.sectionDesc("4:4:4 preserves full color resolution. 4:2:0 makes smaller files. Applies to the JPEG base, including Ultra HDR."))
             kit.content.addView(kit.sectionTitle("JPEG finishing"))
             fun finishing(kind: LucidDenoise, key: String) {
-                val value = prefs.getInt(key, kind.home).coerceIn(0, 100)
+                val value = prefs.getInt(key, if (kind == LucidDenoise.SHARP) 0 else kind.home).coerceIn(0, 100)
                 kit.content.addView(kit.lucidSlider(kind, value) { step ->
-                    prefs.edit().putInt(key, step).apply()
+                    val edit=prefs.edit().putInt(key, step)
+                    if (key==LuxJpeg.SHARP) edit.remove(LuxJpeg.AUTO_EDGES)
+                    edit.apply()
                     step
                 })
             }
             finishing(LucidDenoise.CHROMA, Lucid.COLOR)
+            kit.content.addView(kit.luxSwitch("Directional chroma denoise",
+                "Smooths color speckles in flat areas while protecting fine color lines. Works even at 0% Chroma denoise. From ISO 3200 it also targets larger shadow patches. Adds processing time.",
+                prefs.getBoolean(LuxJpeg.DIRECTIONAL, false)) { enabled ->
+                prefs.edit().putBoolean(LuxJpeg.DIRECTIONAL, enabled).apply()
+            })
             finishing(LucidDenoise.LUMA, LuxJpeg.LUMA)
             finishing(LucidDenoise.SHARP, LuxJpeg.SHARP)
             kit.content.addView(kit.sectionDesc("Noise reduction adapts to ISO. Double-tap a slider to restore its default."))
@@ -443,31 +453,46 @@ internal class JpegLookSettingsSection(
             })
         }
         kit.content.addView(kit.sectionTitle("Tone mapper"))
-        kit.content.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            for (mode in PhotoToneMapper.selectable) {
-                addView(Button(activity).apply {
-                    text = mode.label
-                    isAllCaps = false
-                    val selected = currentJpegSettings.toneMapper == mode
-                    isSelected = selected
-                    contentDescription = "${mode.label} tone mapper${if (selected) ", selected" else ""}"
-                    setTextColor(if (selected) android.graphics.Color.BLACK else activity.getColor(R.color.text_primary))
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = kit.dp(10).toFloat()
-                        setColor(if (selected) android.graphics.Color.WHITE else activity.getColor(R.color.surface_container))
-                    }
-                    setOnClickListener {
-                        if (mode != currentJpegSettings.toneMapper &&
-                            applyJpegOutputSettings(currentJpegSettings.copy(toneMapper = mode))) {
-                            host.reshow()
+        for (row in PhotoToneMapper.selectable.chunked(3)) {
+            kit.content.addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                for (mode in row) {
+                    addView(Button(activity).apply {
+                        text = mode.label
+                        isAllCaps = false
+                        val selected = currentJpegSettings.toneMapper == mode
+                        isSelected = selected
+                        contentDescription = "${mode.label} tone mapper${if (selected) ", selected" else ""}"
+                        setTextColor(if (selected) android.graphics.Color.BLACK else activity.getColor(R.color.text_primary))
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = kit.dp(10).toFloat()
+                            setColor(if (selected) android.graphics.Color.WHITE else activity.getColor(R.color.surface_container))
                         }
-                    }
-                }, LinearLayout.LayoutParams(0, kit.dp(48), 1f).apply {
-                    setMargins(kit.dp(4), 0, kit.dp(4), 0)
-                })
-            }
-        })
+                        setOnClickListener {
+                            if (mode != currentJpegSettings.toneMapper &&
+                                applyJpegOutputSettings(currentJpegSettings.copy(toneMapper = mode))) {
+                                host.reshow()
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(0, kit.dp(48), 1f).apply {
+                        setMargins(kit.dp(4), 0, kit.dp(4), 0)
+                    })
+                }
+            })
+        }
+        if (currentJpegSettings.toneMapper == PhotoToneMapper.AGX && host.developedIsJpeg) {
+            kit.content.addView(SettingsSwitch(activity).apply {
+                text = "Adaptive Highlights"
+                setTextColor(activity.getColor(R.color.text_primary))
+                isChecked = currentJpegSettings.adaptiveHighlights
+                setOnCheckedChangeListener { button, enabled ->
+                    if (enabled != currentJpegSettings.adaptiveHighlights &&
+                        !applyJpegOutputSettings(currentJpegSettings.copy(adaptiveHighlights = enabled)))
+                        button.isChecked = currentJpegSettings.adaptiveHighlights
+                }
+            })
+            kit.content.addView(kit.inlineHint("Preserves local texture in bright areas of merged AgX JPEGs, including Ultra HDR. Fades as noise rises. Off restores the original AgX curve."))
+        }
         // One visible reset at the top of the section: the selected mapper's look sliders
         // back to their defaults (the mapper itself and exposure/highlight settings stay).
         kit.content.addView(Button(activity).apply {
@@ -478,13 +503,15 @@ internal class JpegLookSettingsSection(
                 val d = JpegOutputSettings()
                 val next = when (cur.toneMapper) {
                     PhotoToneMapper.AGX -> cur.copy(
-                        agxLook = d.agxLook, agxPurityBoost = d.agxPurityBoost, agxContrast = d.agxContrast,
+                        agxLook = d.agxLook, adaptiveHighlights = d.adaptiveHighlights, agxPurityBoost = d.agxPurityBoost, agxContrast = d.agxContrast,
                         agxSaturation = d.agxSaturation, agxHuePreservation = d.agxHuePreservation,
                         agxShadowEv = d.agxShadowEv, agxHighlightEv = d.agxHighlightEv,
                         agxGamutCompression = d.agxGamutCompression)
+                    PhotoToneMapper.NTRL -> cur.copy(toneLook = cur.toneLook.copy(ntrlExposureEv = 0f, ntrlContrast = 1f, ntrlSaturation = 1f,
+                        ntrlHighlights = 0f, ntrlShadows = 0f, ntrlMidtones = 0f, ntrlVibrance = 0f, ntrlWhites = 0f, ntrlBlacks = 0f))
                     PhotoToneMapper.OPENDRT -> cur.copy(toneLook = cur.toneLook.copy(
                         openDrt = OpenDrtSettings().withLook(cur.toneLook.openDrt.look)))
-                    else -> cur.copy(toneLook = ToneLookSettings(openDrt = cur.toneLook.openDrt))
+                    else -> cur.copy(toneLook = cur.toneLook.resetLegacy())
                 }
                 if (next == cur) host.setStatus("${cur.toneMapper.label.uppercase()} • ALREADY DEFAULT")
                 else if (applyJpegOutputSettings(next)) {
@@ -496,6 +523,23 @@ internal class JpegLookSettingsSection(
         kit.content.addView(kit.sectionDesc("Double-tap a slider or tap ↺ beside it to reset just that value."))
         if (currentJpegSettings.toneMapper == PhotoToneMapper.ACES_2) {
             kit.content.addView(kit.sectionDesc("ACES 2.0 perceptual tone and gamut mapping. 100 nit SDR rendering for sRGB or Display P3. Look controls are under Advanced tone & color."))
+        }
+        run {
+            val selectProfile = Button(activity).apply {
+                text = "AgX profile · " + X9uDefaults.profileName(currentJpegSettings)
+                setOnClickListener {
+                    RawLensDialogBuilder(activity)
+                        .setTitle("AgX profile")
+                        .setItems(arrayOf("RawLUX Calibrated · OPPO X9U", "AgX Base")) { _, choice ->
+                            val next = if (choice == 0) X9uDefaults.agx(currentJpegSettings)
+                                else X9uDefaults.base(currentJpegSettings)
+                            if (applyJpegOutputSettings(next)) host.reshow()
+                        }.setNegativeButton("Cancel",null).show()
+                }
+            }
+            profileButton = selectProfile
+            kit.content.addView(selectProfile)
+            kit.content.addView(kit.sectionDesc("RawLUX Calibrated · OPPO X9U is tuned for the OPPO Find X9 Ultra. AgX Base uses standard AgX values. Choosing a profile selects AgX and resets its sliders and highlight shoulder."))
         }
         val advancedLookStart = kit.content.childCount
         if (currentJpegSettings.toneMapper == PhotoToneMapper.AGX) {
@@ -618,13 +662,29 @@ internal class JpegLookSettingsSection(
                     { "${50 + it}%" }) { t, v -> t.copy(acesContrast = v) }
                 addLookSlider("ACES saturation", 200, { it.acesSaturation * 100f }, { it / 100f }, pct) { t, v -> t.copy(acesSaturation = v) }
             }
+            PhotoToneMapper.NTRL -> {
+                kit.content.addView(kit.sectionDesc("NTRL · Render exposure adjusts brightness before the colour transform. These controls are independent of AgX."))
+                addLookSlider("NTRL render exposure", 80, { (it.ntrlExposureEv + 2f) * 20f }, { it / 20f - 2f },
+                    { String.format(Locale.US, "%+.2f EV", it / 20f - 2f) }) { t, v -> t.copy(ntrlExposureEv = v) }
+                kit.content.addView(kit.sectionDesc("Grade · Adjust light and colour before the NTRL table. Vibrance mainly affects muted colours."))
+                val signed: (Int) -> String = { if (it>100) "+" + (it-100) else (it-100).toString() }
+                addLookSlider("NTRL highlights", 200, { 100f+it.ntrlHighlights*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlHighlights=v) }
+                addLookSlider("NTRL shadows", 200, { 100f+it.ntrlShadows*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlShadows=v) }
+                addLookSlider("NTRL midtones", 200, { 100f+it.ntrlMidtones*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlMidtones=v) }
+                addLookSlider("NTRL contrast", 200, { 100f+(it.ntrlContrast-1f)*2f*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlContrast=1f+v*.5f) }
+                addLookSlider("NTRL saturation", 200, { 100f+(it.ntrlSaturation-1f)*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlSaturation=1f+v) }
+                addLookSlider("NTRL vibrance", 200, { 100f+it.ntrlVibrance*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlVibrance=v) }
+                kit.content.addView(kit.sectionDesc("Output · Adjust the lightest and darkest tones after the NTRL table."))
+                addLookSlider("NTRL whites", 200, { 100f+it.ntrlWhites*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlWhites=v) }
+                addLookSlider("NTRL blacks", 200, { 100f+it.ntrlBlacks*100f }, { (it-100)/100f }, signed) { t,v -> t.copy(ntrlBlacks=v) }
+            }
             PhotoToneMapper.OPENDRT -> {
                 kit.content.addView(kit.sectionDesc("OpenDRT v1.1.0 by Jed Smith (GPL-3.0). Pick a look or tonescale preset to load its upstream values, then fine-tune every OpenDRT parameter below. SDR 100 nit, sRGB or Display P3 output."))
                 fun setOdrt(next: OpenDrtSettings) {
                     if (applyJpegOutputSettings(currentJpegSettings.copy(toneLook = currentJpegSettings.toneLook.copy(openDrt = next)))) host.reshow()
                 }
                 fun choose(title: String, items: List<String>, pick: (Int) -> Unit) {
-                    android.app.AlertDialog.Builder(activity).setTitle(title)
+                    RawLensDialogBuilder(activity).setTitle(title)
                         .setItems(items.toTypedArray()) { _, i -> pick(i) }.show()
                 }
                 val odrt = currentJpegSettings.toneLook.openDrt.bounded()
@@ -681,14 +741,15 @@ internal class JpegLookSettingsSection(
                 text = "Reset ${currentJpegSettings.toneMapper.label} look"
                 setOnClickListener {
                     val look = currentJpegSettings.toneLook
-                    val reset = if (currentJpegSettings.toneMapper == PhotoToneMapper.OPENDRT) look.copy(openDrt = OpenDrtSettings().withLook(look.openDrt.look))
-                        else ToneLookSettings(openDrt = look.openDrt)
+                    val reset = if (currentJpegSettings.toneMapper == PhotoToneMapper.NTRL) look.copy(ntrlExposureEv = 0f, ntrlContrast = 1f, ntrlSaturation = 1f)
+                        else if (currentJpegSettings.toneMapper == PhotoToneMapper.OPENDRT) look.copy(openDrt = OpenDrtSettings().withLook(look.openDrt.look))
+                        else look.resetLegacy()
                     if (applyJpegOutputSettings(currentJpegSettings.copy(toneLook = reset))) host.reshow()
                 }
             })
         }
         kit.content.addView(SettingsSwitch(activity).apply {
-            text = "Adaptive development exposure (AUTO and ZSL)"
+            text = "Adaptive development exposure (Auto Mode and ZSL Mode)"
             setTextColor(activity.getColor(R.color.text_primary))
             isChecked = currentJpegSettings.adaptiveExposureAuto
             setOnCheckedChangeListener { button, enabled ->
@@ -755,40 +816,6 @@ internal class JpegLookSettingsSection(
             { "$it%" },
             { settings, value -> settings.copy(highlightShoulder = value / 100f) }
         )
-        kit.content.addView(Button(activity).apply {
-            text = "Restore RawLUX AgX"
-            setOnClickListener {
-                if (applyJpegOutputSettings(X9uDefaults.agx(currentJpegSettings))) {
-                    host.setStatus("RawLUX AgX")
-                    host.reshow()
-                }
-            }
-        })
-        kit.content.addView(Button(activity).apply {
-            text = "Reset official AgX Base"
-            setOnClickListener {
-                val official = JpegOutputSettings(
-                    activeDLighting = currentJpegSettings.activeDLighting,
-                    ultraHdr = currentJpegSettings.ultraHdr,
-                    displayP3 = currentJpegSettings.displayP3,
-                    adaptiveExposureAuto = currentJpegSettings.adaptiveExposureAuto,
-                    adaptiveExposureProgramStrength = currentJpegSettings.adaptiveExposureProgramStrength,
-                    highlightHeadroom = currentJpegSettings.highlightHeadroom,
-                    highlightSoftHeadroom = currentJpegSettings.highlightSoftHeadroom,
-                    highlightShoulder = currentJpegSettings.highlightShoulder,
-                    shadowLift = currentJpegSettings.shadowLift,
-                    highlightRecovery = currentJpegSettings.highlightRecovery,
-                    demosaic = currentJpegSettings.demosaic,
-                    chromaCleanup = currentJpegSettings.chromaCleanup,
-                    toneLook = currentJpegSettings.toneLook,
-                    photoLut = currentJpegSettings.photoLut
-                )
-                if (applyJpegOutputSettings(official)) {
-                    host.setStatus("AGX RESET • OFFICIAL BASE")
-                    host.reshow()
-                }
-            }
-        })
         kit.polish()
         kit.collapseRange(advancedLookStart, kit.content.childCount, "Advanced tone & color",
             "Tone mapping, color and highlight controls")

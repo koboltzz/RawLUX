@@ -112,7 +112,10 @@ data class JpegOutputSettings(
     val portrait: PortraitSettings = PortraitSettings(),
     /** Sigmoid / ACES 2.0 / Basic look controls (neutral defaults). */
     val toneLook: ToneLookSettings = ToneLookSettings(),
-    val photoLut: PhotoLutLook? = null
+    val photoLut: PhotoLutLook? = null,
+    val adaptiveHighlights: Boolean = true,
+    // Resolved at development from the reference metadata, never used for metering.
+    val luxHighlightStrength: Float = 0f
 ) {
     /**
      * Expand the existing AgX shadow range to restore middle grey after protection.

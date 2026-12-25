@@ -83,10 +83,7 @@ vec4 shadeQuad(ivec2 q, ivec4 ch) {
     return vec4(g.x, gr, gb, g.w);
 }
 
-void main() {
-    ivec2 ij = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(ij, p.u_frameSize))) return;
-    ivec2 q = p.u_quadBase + ij * p.u_step;
+vec4 readCell(ivec2 q) {
     vec4 b;
     if (ALIGNED_WORDS) {
         uint row = uint(q.y) * uint(p.u_pitch) + uint(q.x);
@@ -103,5 +100,22 @@ void main() {
     if (p.u_shadeDims.z != 0) {
         b *= shadeQuad(q, p.u_chans);
     }
+    return b;
+}
+
+void main() {
+    ivec2 ij = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(ij, p.u_frameSize))) return;
+    ivec2 q = p.u_quadBase + ij * p.u_step;
+    vec4 b = readCell(q);
+#ifdef RAWLUX_VIEWFINDER
+    // A 50 MP RAW stream covers four complete Bayer cells per preview pixel.
+    // The full tile fits because the preview dimensions round down by step.
+    // Recording and development keep the original binaries without this flag.
+    if (p.u_step == 4 && max(p.u_frameSize.x,p.u_frameSize.y) > 1080) {
+        b = .25 * (b + readCell(q + ivec2(2,0)) +
+                   readCell(q + ivec2(0,2)) + readCell(q + ivec2(2,2)));
+    }
+#endif
     imageStore(img_out, ij, b);
 }

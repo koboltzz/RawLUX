@@ -1,4 +1,4 @@
-# RawLUX R1.0 privacy
+# RawLUX R2.0 privacy
 
 RawLUX processes camera frames, exposure data and image adjustments on the phone. The camera uses local preferences to store lens settings and color choices. RawLUX has no advertising, analytics or app account.
 
@@ -8,7 +8,9 @@ RawLUX processes camera frames, exposure data and image adjustments on the phone
 - The gallery can use media access to show previous captures. Saved files normally go to `DCIM/RawLens`. Exports, videos, DNGs, saved bursts and sidecar files can contain camera and capture metadata.
 - Optional geotagging adds location data to supported photos and videos. Check metadata before sharing files. Imported settings may change capture preferences.
 - Motion sensors support leveling, frame selection and stabilization. Some video and sidecar formats store motion data with a capture.
-- Notifications show progress while captures are processed. Pending work may use temporary storage. The queue is lost if Android terminates the process.
+- Notifications show progress while captures are processed. Raw sensor data and per-shot settings can remain in app-private storage while processing is pending. Fully staged work can resume after reopening. Cancel unsaved jobs from the expanded notification. Clearing app data removes pending work.
+- Performance diagnostics are optional. If enabled, up to 100 recent LK-R measurements are kept on the device. App logging is a separate option. Check logs before sharing.
+- Settings transfer is optional and can use a JSON backup or a compatible earlier RawLUX installation. Direct transfer requires a matching app signature. A backup may contain device-specific settings.
 
 ## Network access
 

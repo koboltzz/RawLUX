@@ -12,7 +12,7 @@ internal object LuxMergeTiming {
     private const val MIN_SAMPLES = 3
     private const val MAX_SETUPS = 12
     private const val INTRO = "One worker with pauses limits peak load."
-    const val EXAMPLE = "$INTRO If a merge takes 20% longer at 25% lower power, it uses 10% less energy."
+    const val EXAMPLE = "$INTRO A 30% longer merge at 25% lower power uses about 2.5% less energy per merge."
 
     internal fun history(list: String?, sample: Long? = null): List<Long> = buildList {
         list?.split(',')?.mapNotNull { it.toLongOrNull() }?.filter { it > 0 }?.let { addAll(it) }

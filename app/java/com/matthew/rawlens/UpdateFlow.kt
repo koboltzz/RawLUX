@@ -156,12 +156,7 @@ class UpdateFlow(
         }
         action("Later") {}
         action("Skip this version") { UpdateChecker.skipTag(activity, info.tag) }
-        dialog.setContentView(column)
-        dialog.window?.apply {
-            setBackgroundDrawableResource(R.drawable.quick_panel)
-            val metrics = activity.resources.displayMetrics
-            setLayout(minOf(metrics.widthPixels - dp(24), dp(560)), (metrics.heightPixels * .85f).toInt())
-        }
+        LuxMenuLayout.showIn(dialog,activity,column,560,fixedHeight=true,card=true)
         dialog.show()
         dialog.window?.decorView?.let { StableUiScale.followSystemText(it) }
     }

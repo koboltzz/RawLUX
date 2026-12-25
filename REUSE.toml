@@ -140,3 +140,9 @@ path = "gradle/wrapper/gradle-wrapper.jar"
 precedence = "override"
 SPDX-FileCopyrightText = "Gradle Inc."
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["app/resources/lux/ntrl.bin", "validation/R1.1-B27/rawr_ntrl.cube"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 adityawarmanfw and RAWR contributors"
+SPDX-License-Identifier = "GPL-3.0-only"

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "lkrl_full.h"
+#include "../../../../../../app/native/lux_reference.h"
 #include "lkrl_pack.h"
 #include "lkrl_prior.h"
 #include "lkrl_unet.h"
@@ -109,7 +110,7 @@ thread_local bool g_highlight_rec = true;
 jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_px, jintArray cfa_j,
               jfloatArray black_j, jfloat white, jfloatArray wb_j, jint s, jint tile, jint overlap,
               jintArray crop_j, jboolean dct, jfloatArray stats_j, jfloatArray tuning_j, jint out_w_req,
-              jint out_h_req, jint packed_bits = 0) {
+              jint out_h_req, jint packed_bits = 0, jobject guide = nullptr, bool diagnostics = false) {
   g_last_profile.clear();
   const int workers = std::exchange(g_x9u_workers, 0);
   x9u::gate().checkpoint();
@@ -215,21 +216,29 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
   g_noise_model = {};
   if (!noise_model.path.empty() && noise_model.iso > 0) {
     // Same mix as HDR+ (RawNoiseModel.combineNoise): model prior, this burst's fit as evidence.
-    prm.noise_refine = [noise_model](float* a, float* b, int bins) {
+    prm.noise_refine = [noise_model, diagnostics](float* a, float* b, int bins) {
       const auto model = rawlens_noise::fit(rawlens_noise::loadSamples(noise_model.path));
       if (!model.supports(noise_model.iso)) {
-        LKR_LOG("noise: learned model untrained at ISO %.0f, burst fit a=%.3g b=%.3g", noise_model.iso, *a, *b);
+        if (diagnostics) LKR_LOG("noise: learned model untrained at ISO %.0f, burst fit a=%.3g b=%.3g", noise_model.iso, *a, *b);
         return false;
       }
       const bool ok = std::isfinite(*a) && std::isfinite(*b) && *a >= 0 && *b >= 0;
       const auto c = rawlens_noise::combine(model, noise_model.iso, *a, *b, bins, ok);
       if (!(std::isfinite(c.a) && std::isfinite(c.b) && c.a >= 0 && c.b >= 0)) return false;
-      LKR_LOG("noise: burst a=%.3g b=%.3g (%d bins) + learned (ISO %.0f, %d samples) -> a=%.3g b=%.3g w=%.2f",
+      if (diagnostics) LKR_LOG("noise: burst a=%.3g b=%.3g (%d bins) + learned (ISO %.0f, %d samples) -> a=%.3g b=%.3g w=%.2f",
               *a, *b, bins, noise_model.iso, model.samples, c.a, c.b, c.w);
       *a = c.a;
       *b = c.b;
       return true;
     };
+  }
+  prm.lux_diagnostics = diagnostics;
+  if(guide) {
+    jlong size=env->GetDirectBufferCapacity(guide);
+    if(size>=jlong(sizeof(LuxReference)) && size<=24*1024*1024) {
+      prm.lux_reference=env->GetDirectBufferAddress(guide);
+      prm.lux_capacity=size_t(size);
+    }
   }
   prm.s = s;
   prm.exposure.swap(g_exposure);
@@ -264,7 +273,7 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
     lkrl::ApplyTuning(tv.data(), int(tv.size()), &prm);
     int n = 0;
     for (float f : tv) n += std::isfinite(f) ? 1 : 0;
-    if (n) LKR_LOG("LK-SR Lab: %d overridden setting(s)", n);
+    if (diagnostics && n) LKR_LOG("LK-SR Lab: %d overridden setting(s)", n);
   }
 #ifdef __ANDROID__
   {  // A/B switches for device benchmarks: adb shell setprop debug.lkr.gather 1
@@ -292,7 +301,7 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
     prm.battery_saver = workers == 1;
     prm.min_workers = prm.battery_saver ? 1 : std::min(prm.min_workers, 2);
   }
-  LKR_LOG("adjoint: %s", prm.solve.gather ? "gather" : "scatter");
+  if (diagnostics) LKR_LOG("adjoint: %s", prm.solve.gather ? "gather" : "scatter");
 #ifdef __ANDROID__
   {
     char v[PROP_VALUE_MAX] = {0};
@@ -323,10 +332,14 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
   if (out_w_req > 0 && out_h_req > 0 && (out_w_req != ow || out_h_req != oh)) {
     std::vector<float> small;
     lkrl::AreaResampleRgb(rgb, ow, oh, out_w_req, out_h_req, &small);
-    LKR_LOG("resampled %dx%d -> %dx%d", ow, oh, int(out_w_req), int(out_h_req));
+    if (diagnostics) LKR_LOG("resampled %dx%d -> %dx%d", ow, oh, int(out_w_req), int(out_h_req));
     rgb.swap(small);
     ow = out_w_req;
     oh = out_h_req;
+  }
+  if (prm.lux_reference && uintptr_t(prm.lux_reference)%alignof(LuxReference)==0) {
+    auto* ref=static_cast<LuxReference*>(prm.lux_reference);
+    if (ref->magic==LX_REF_READY) { ref->outW=ow; ref->outH=oh; }
   }
   const size_t bytes = direct ? size_t(ow) * oh * 12 : rgb.size() * 4;
   void* out = direct;
@@ -347,28 +360,45 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
       if (env->GetArrayLength(stats_j) > 16) {
         const jfloat allowed = float(st.allowed_workers);
         env->SetFloatArrayRegion(stats_j, 16, 1, &allowed);
+        if (diagnostics && env->GetArrayLength(stats_j) >= 19) {
+          const jfloat repairs[2]={float(st.tile_rescues),float(st.range_rescues)};
+          env->SetFloatArrayRegion(stats_j,17,2,repairs);
+          if (env->GetArrayLength(stats_j) >= 21) {
+            const jfloat windows[2]={float(st.moved_windows),float(st.clipped_windows)};
+            env->SetFloatArrayRegion(stats_j,19,2,windows);
+            if (env->GetArrayLength(stats_j)>=24) {
+              const jfloat scene[3]={float(st.scene_cells),float(st.scene_seams),float(st.scene_pixels)};
+              env->SetFloatArrayRegion(stats_j,21,3,scene);
+              if(env->GetArrayLength(stats_j)>=25){
+                const jfloat bias=float(st.scene_bias);
+                env->SetFloatArrayRegion(stats_j,24,1,&bias);
+              }
+            }
+          }
+        }
       }
     }
   }
-  if (st.hdr_white > 1.0f) LKR_LOG("hdr: white %.3f (output level of the clip)", st.hdr_white);
-  if (!st.gpu_profile.empty())
-    LKR_LOG("gpu profile (sum of %d workers, ms): %s", st.workers, st.gpu_profile.c_str());
-  LKR_LOG("mode: %s", backend != 0.0f ? "DCT x-step" : "no prior");
-  LKR_LOG("look: prior %.2f grain %.2f (sigma %.5f)", st.prior_gain, st.grain, st.sigma);
-  LKR_LOG("merge %dx%d s=%d K=%d tiles %d: noise %.0f coarse %.0f tiles %.0f (gpu %.0f prior %.0f) total %.0f ms",
-          ow, oh, s, int(K), st.tiles, st.ms_noise, st.ms_coarse, st.ms_tiles, st.ms_gpu, st.ms_prior, st.ms_total);
-  LKR_LOG("reference frame %d (sharpest)", st.ref_index);
-  LKR_LOG("workers %d, tile sums: solve %.0f (gpu %.0f prior %.0f init %.0f finish %.0f other %.0f) prep %.0f (load %.0f) blend %.0f | setup %.0f wait %.0f ms",
-          st.workers, st.ms_solve, st.ms_gpu, st.ms_prior, st.ms_init, st.ms_finish,
-          st.ms_solve - st.ms_gpu - st.ms_prior - st.ms_init - st.ms_finish, st.ms_prep, st.ms_load, st.ms_blend, st.ms_setup, st.ms_wait);
-  const auto& gs = st.gpu_stats;
-  LKR_LOG("GPU host totals: alloc %llu (%.1f MiB cumulative, %.1f MiB summed peaks) %.1f ms; pipelines %llu %.1f ms; sets %llu %.1f ms",
-          (unsigned long long)gs.allocations, gs.allocated_bytes / 1048576.0, gs.peak_bytes / 1048576.0, gs.alloc_ms,
-          (unsigned long long)gs.pipelines, gs.pipeline_ms, (unsigned long long)gs.sets, gs.sets_ms);
-  LKR_LOG("GPU work totals: submissions %llu dispatches %llu copies %llu; record %.1f queue %.1f fenceWait %.1f coherency %.1f query %.1f ms",
-          (unsigned long long)gs.submissions, (unsigned long long)gs.dispatches, (unsigned long long)gs.copies,
-          gs.record_ms, gs.queue_ms, gs.wait_ms, gs.coherency_ms, gs.query_ms);
-
+  if (diagnostics) {
+    if (st.hdr_white > 1.0f) LKR_LOG("hdr: white %.3f (output level of the clip)", st.hdr_white);
+    if (!st.gpu_profile.empty())
+      LKR_LOG("gpu profile (sum of %d workers, ms): %s", st.workers, st.gpu_profile.c_str());
+    LKR_LOG("mode: %s", backend != 0.0f ? "DCT x-step" : "no prior");
+    LKR_LOG("look: prior %.2f grain %.2f (sigma %.5f)", st.prior_gain, st.grain, st.sigma);
+    LKR_LOG("merge %dx%d s=%d K=%d tiles %d: noise %.0f coarse %.0f tiles %.0f (gpu %.0f prior %.0f) total %.0f ms",
+            ow, oh, s, int(K), st.tiles, st.ms_noise, st.ms_coarse, st.ms_tiles, st.ms_gpu, st.ms_prior, st.ms_total);
+    LKR_LOG("reference frame %d (sharpest)", st.ref_index);
+    LKR_LOG("workers %d, tile sums: solve %.0f (gpu %.0f prior %.0f init %.0f finish %.0f other %.0f) prep %.0f (load %.0f) blend %.0f | setup %.0f wait %.0f ms",
+            st.workers, st.ms_solve, st.ms_gpu, st.ms_prior, st.ms_init, st.ms_finish,
+            st.ms_solve - st.ms_gpu - st.ms_prior - st.ms_init - st.ms_finish, st.ms_prep, st.ms_load, st.ms_blend, st.ms_setup, st.ms_wait);
+    const auto& gs = st.gpu_stats;
+    LKR_LOG("GPU host totals: alloc %llu (%.1f MiB cumulative, %.1f MiB summed peaks) %.1f ms; pipelines %llu %.1f ms; sets %llu %.1f ms",
+            (unsigned long long)gs.allocations, gs.allocated_bytes / 1048576.0, gs.peak_bytes / 1048576.0, gs.alloc_ms,
+            (unsigned long long)gs.pipelines, gs.pipeline_ms, (unsigned long long)gs.sets, gs.sets_ms);
+    LKR_LOG("GPU work totals: submissions %llu dispatches %llu copies %llu; record %.1f queue %.1f fenceWait %.1f coherency %.1f query %.1f ms",
+            (unsigned long long)gs.submissions, (unsigned long long)gs.dispatches, (unsigned long long)gs.copies,
+            gs.record_ms, gs.queue_ms, gs.wait_ms, gs.coherency_ms, gs.query_ms);
+  }
   jobject buf = env->NewDirectByteBuffer(out, jlong(bytes));
   if (!buf) std::free(out);
   return buf;
@@ -400,9 +430,9 @@ extern "C" JNIEXPORT jobject JNICALL Java_com_matthew_rawlens_LkrBridge_nativeMe
     JNIEnv* env, jclass, jobjectArray frames, jint w, jint h, jint row_stride_px, jintArray cfa, jfloatArray black,
     jfloat white, jfloatArray wb, jint s, jint tile, jint overlap, jintArray crop, jboolean dct,
     jfloatArray stats, jfloatArray tuning,
-    jint out_w, jint out_h) {
+    jint out_w, jint out_h, jobject guide, jboolean diagnostics) {
   return Merge(env, frames, w, h, row_stride_px, cfa, black, white, wb, s, tile, overlap, crop, dct, stats, tuning, out_w,
-               out_h);
+               out_h,0,guide,diagnostics);
 }
 
 // Settings -> Merge -> "Network" (learned post-fit prior on the NPU). Turning it on compiles the NPU
@@ -519,9 +549,9 @@ extern "C" JNIEXPORT jobject JNICALL Java_com_matthew_rawlens_LkrBridge_nativeMe
     JNIEnv* env, jclass, jobjectArray frames, jint w, jint h, jint packed_bits, jintArray cfa, jfloatArray black,
     jfloat white, jfloatArray wb, jint s, jint tile, jint overlap, jintArray crop, jboolean dct,
     jfloatArray stats, jfloatArray tuning,
-    jint out_w, jint out_h) {
+    jint out_w, jint out_h, jobject guide, jboolean diagnostics) {
   return Merge(env, frames, w, h, w, cfa, black, white, wb, s, tile, overlap, crop, dct, stats, tuning, out_w, out_h,
-               packed_bits);
+               packed_bits,guide,diagnostics);
 }
 
 // Copies one RAW16 frame out of its camera buffer into malloc memory, rows tight (w samples).
@@ -608,6 +638,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_matthew_rawlens_LkrBridge_nativeSetWo
   g_x9u_workers = workers;
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_matthew_rawlens_LkrBridge_nativeBindQueue(JNIEnv*, jclass, jlong id) {
+  x9u::queueTicket() = id;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_matthew_rawlens_LkrBridge_nativeDiscardThrough(JNIEnv*, jclass, jlong id) {
+  x9u::discardThrough(id);
+}
 extern "C" JNIEXPORT jint JNICALL Java_com_matthew_rawlens_LkrBridge_nativeProgress(JNIEnv*, jclass, jboolean reset) {
   if (reset) x9u::progress().store(0,std::memory_order_relaxed);
   return x9u::progress().load(std::memory_order_relaxed);

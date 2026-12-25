@@ -36,7 +36,7 @@ class DevelopQueueService : Service() {
         val pause=PendingIntent.getService(this,3,Intent(this,DevelopQueueService::class.java).setAction(PAUSE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val note=Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_tune)
-            .setContentTitle("Develop queue").setContentText(message).setContentIntent(open)
+            .setContentTitle("${LuxMergeNotice.app} · Develop queue").setContentText(message).setContentIntent(open)
             .setOngoing(true).setOnlyAlertOnce(true).addAction(Notification.Action.Builder(null,"Stop after current",pause).build()).build()
         if(Build.VERSION.SDK_INT>=35) startForeground(ID,note,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
         else if(Build.VERSION.SDK_INT>=34) startForeground(ID,note,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)

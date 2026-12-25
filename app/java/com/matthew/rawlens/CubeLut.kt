@@ -66,6 +66,11 @@ class CubeLut private constructor(
     companion object {
         private val TOKEN_SEPARATOR = Regex("\\s+")
         const val MAX_BYTES = 32 * 1024 * 1024
+        internal fun restore(title:String, n:Int, low:FloatArray, high:FloatArray, rgb:FloatArray): CubeLut {
+            require(n in 16..65 && low.size == 3 && high.size == 3 && rgb.size == n*n*n*3)
+            require((0..2).all { low[it].isFinite() && high[it].isFinite() && low[it]<high[it] })
+            return CubeLut(title,n,low,high,rgb)
+        }
 
         /** Resource limits are app policy, not additional .cube format rules. */
         fun parse(reader: Reader): CubeLut {

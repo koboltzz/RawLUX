@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RawLUX additional stages in display space, shared by SDR and HDR bases.
+// RawLUX R3.4. Additional stages in display space, shared by SDR and HDR bases.
 // The 8x8 field contains corrections, not replacement colours. A flat coloured
 // patch has zero correction regardless of saturation. The guard also accounts
 // for isoluminant colour edges, which a luminance-only guide would miss.
-typedef struct { Guide g; int16_t u,v,span,quiet; } LuxCell;
+typedef struct { Guide g; int16_t u,v,span,quiet,confidence; } LuxCell;
 
 // The last part of the high-ISO control targets small colour clusters.
 // Estimate the local colour from a ring of cells. Require similar luminance
@@ -82,6 +82,11 @@ static void lux_color(LuxBand *img) {
         Guide c=cell->g;
         float su=0,sv=0,total=0;
         int range=clampi(36-c.y/6,14,30);
+        LuxWeights z={0};
+        if(img->map) {
+            z=lx_weight19(img,8*i+4,8*j+4,0,0);
+            range=clampi(range+nearest(11.f*z.noise-5.f*z.protect-3.f*z.edge),12,41);
+        }
         for(int b=clampi(j-3,0,ny-1);b<=j+3 && b<ny;b++)
         for(int a=clampi(i-3,0,nx-1);a<=i+3 && a<nx;a++) {
             Guide t=grid[b*nx+a].g;
@@ -94,10 +99,18 @@ static void lux_color(LuxBand *img) {
             su+=weight*(t.u-c.u); sv+=weight*(t.v-c.v); total+=weight;
         }
         float gain=strength*(c.y<=75?1.f:clampi(175-c.y,0,100)*.01f);
+        if(img->map)gain=fminf(1.f,gain*(1.f+.16f*z.noise-.55f*z.protect-.22f*z.edge));
+        // Reuse the 8px grid for the fine residual. Widening only the outer
+        // spatial search does little for uncorrelated pixel noise.
+        cell->confidence=img->map?nearest(255.f*z.noise*(1.f-z.edge)*(1.f-z.protect)):0;
         cell->u=nearest(256*gain*su/total);
         cell->v=nearest(256*gain*sv/total);
         cell->quiet=0;
-        if(img->boost>0) lux_surround(grid,nx,ny,i,j,img->boost);
+        if(img->boost>0){
+            float boost=img->boost;
+            if(img->map)boost*=1.f+.5f*z.noise-.72f*z.protect-.24f*z.edge;
+            lux_surround(grid,nx,ny,i,j,boost);
+        }
     }
     for(int y=0;y<h;y++) {
         uint8_t *p=lux_at(img,y);
@@ -120,12 +133,22 @@ static void lux_color(LuxBand *img) {
             int dr=sq(gu/256)+sq(gv/256)+2*sq(gl/256);
             int quiet=img->boost>0 ? LUX_INTERP(quiet)/256 : 0;
             if(dr>=625 && (quiet<=0 || dr>=1296)) continue;
+            int confidence=img->map?LUX_INTERP(confidence)/256:0;
             int u=LUX_INTERP(u), v=LUX_INTERP(v);
             #undef LUX_INTERP
             if(dr<256 && luma(p)<160) {
                 float fine=strength*.36f*(256-dr)*clampi(160-luma(p),0,80)/80.f;
                 u+=nearest(gu*fine);
                 v+=nearest(gv*fine);
+            }
+            if(confidence && dr<625){
+                // Blend the local residual only when RGB and brightness
+                // agree. Preserve thin edges and high-saturation features.
+                float gate=clampi(18-abs(gl/256),0,11)*(1.f/11.f);
+                float blend=.34f*strength*(confidence/255.f)*gate*
+                    clampi(155-luma(p),0,80)*(1.f/80.f)*clampi(60-span,0,15)*(1.f/15.f);
+                u+=nearest(clampi(gu,-4608,4608)*(256.f*blend));
+                v+=nearest(clampi(gv,-4608,4608)*(256.f*blend));
             }
             float protect=dr<=100?1.f:clampi(625-dr,0,525)/525.f;
             if(quiet>0) {
@@ -146,10 +169,10 @@ static void lux_color(LuxBand *img) {
     }
 }
 
-// A 13x13 rolling window covers the spatially correlated grain left
+// R3.3. A 13x13 rolling window covers the spatially correlated grain left
 // after 2x LK-R. The local variance and directional contrasts taper smoothing
 // before edges. RGB gets one common delta, avoiding chroma drift.
-// The edge pass also reads the outer rows for wider, softer transitions.
+// R3.6 also reads the outer rows for wider, softer transitions.
 typedef struct { int sum, sumsq; } LuxColumn;
 static void lux_row(uint8_t *dst,const uint8_t *p,int w,int r) {
     for(int x=0;x<w;x++,p+=4) dst[x+r]=(uint8_t)luma(p);
@@ -169,6 +192,10 @@ static inline int lux_box9(uint8_t **rows,int x,int y) {
     return lux_triplet(rows[y-1]+x)+lux_triplet(rows[y]+x)+lux_triplet(rows[y+1]+x);
 }
 
+// On broad edges the old six-level ceiling was reached well before
+// the measured plateau, even at modest contrasts. Limit only the
+// coherent edge response to 27 levels at 100%, before user scaling.
+enum { lux_edge_max = 27, lux_smooth_max = 6 };
 static inline float lux_sharpen(uint8_t **rows,int x,float amount,float smooth) {
     const uint8_t *b=rows[-1]+x,*c=rows[0]+x,*d=rows[1]+x;
     const int gx=b[5]-b[-5]+c[5]-c[-5]+d[5]-d[-5];
@@ -202,8 +229,8 @@ static inline float lux_sharpen(uint8_t **rows,int x,float amount,float smooth) 
     const int head=delta>0?high-c[0]*9:c[0]*9-low;
     if(head<5 || (c[0]*18-left-right)*delta<=0) return smooth;
     const float weight=clampi(span-45,0,72)*(1.f/72.f);
-    const int limit=head>54?54:head;
-    const float target=clampi(delta,-limit,limit)*(1.f/9.f);
+    const int limit=head>9*lux_edge_max?9*lux_edge_max:head;
+    const float target=clampi(2*delta,-limit,limit)*(1.f/9.f);
     return smooth*(1.f-amount*weight)+target*(amount*weight);
 }
 
@@ -252,7 +279,13 @@ static void lux_detail(LuxBand *img) {
                     float flat=variance<=31.f?1.f:(93.f-variance)/62.f;
                     float edge=clampi(54-gradient,0,30)/30.f;
                     float protect=fabsf(delta)<=9.f?1.f:(18.f-fabsf(delta))/9.f;
-                    change=smooth*.88f*flat*edge*protect*delta;
+                    float filtered=smooth*.88f*flat*edge*protect*delta;
+                    if(img->map){
+                        LuxWeights z=lx_weight19(img,x-r,y,0,0);
+                        filtered*=1.f+.13f*z.noise-.64f*z.edge-.25f*z.protect;
+                    }
+                    // This cap is independent of edge sharpening, including at 0%.
+                    change=fminf(lux_smooth_max,fmaxf(-lux_smooth_max,filtered));
                 }
             }
             if(sharp>0) {
@@ -283,7 +316,7 @@ static void lux_detail(LuxBand *img) {
                     }
                 }
             }
-            const int v=clampi(nearest(change),-6,6);
+            const int v=clampi(nearest(change),-lux_edge_max,lux_edge_max);
             if(!v) continue;
             if ((unsigned)(p[0]+v)<256 && (unsigned)(p[1]+v)<256 && (unsigned)(p[2]+v)<256) {
                 p[0]+=v; p[1]+=v; p[2]+=v;

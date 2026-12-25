@@ -24,15 +24,19 @@ class LucidTest {
         val s=lkr.copy(lkrHdr=LkrHdrMode.WINDOW)
         assertEquals(s.lkrHdr,MfsrSettings.fromPreferences(s.toPreferences()).lkrHdr)
     }
-    @Test fun capacities() {
-        for (n in listOf(6,12,24)) {
-            for(i in 0 until 48/n) assertTrue(Lucid.canQueue(n*i,n))
-            assertFalse(Lucid.canQueue(48,n))
-        }
-        assertTrue(Lucid.canQueue(0,59))
-        assertFalse(Lucid.canQueue(25,24))
-        assertTrue(Lucid.canQueue(36,12))
-        assertEquals(8,X9uPolicy.limit(1,6000*X9uPolicy.MIB,3000*X9uPolicy.MIB,24L*4096*3072*2))
+    @Test fun diskCapacityIncludesOutstandingOutputs() {
+        val space = LuxSpace()
+        val free = X9uPolicy.RESERVE + 99
+        val cost = LuxSpace.Cost(55,30)
+        assertTrue(space.fits(free,cost,null))
+        val claim = space.reserve(cost,true)
+        assertTrue(claim.compress)
+        assertFalse(space.fits(free,cost,null))
+        claim.staged()
+        assertFalse(space.fits(free,cost,null))
+        claim.done()
+        claim.done()
+        assertTrue(space.fits(free,cost,null))
     }
     @Test fun ramp() {
         for (iso in listOf(null,100,400)) assertEquals(0f,Lucid.chroma(iso,100),0f)

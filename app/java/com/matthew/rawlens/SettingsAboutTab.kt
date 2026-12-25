@@ -63,8 +63,8 @@ internal fun MainActivity.showAboutSettings(p: SettingsPage) {
         content.addView(TextView(this).apply {
             @Suppress("DEPRECATION")
             val versionName = packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
-            text = "RawLUX $versionName\nIndependent fork of RawLens 2.4.67\n\n" +
-                "Copyright © 2026 RawLens contributors\n\n" +
+            text = "RawLUX R2.0\nIndependent fork of RawLens 2.4.67\nBuild $versionName\n\n" +
+                "Matthew and the RawLens contributors\nAdityawarmanfw (RAWR) · eszdman (PhotonCamera)\nCopyright © 2026 RawLens contributors\n\n" +
                 "RawLens is free software. Its own code is licensed under the GNU GPL version 3 or later " +
                 "(the super-resolution libraries under Apache 2.0). Because it includes GPL-3.0-only code " +
                 "from rawr and AGPL-3.0 code from RapidRAW, the app as distributed is licensed under the " +
@@ -76,6 +76,9 @@ internal fun MainActivity.showAboutSettings(p: SettingsPage) {
                 "Third-party credits and license texts are under Open-source notices below."
             setTextColor(getColor(R.color.text_primary))
             textSize = 14f
+        })
+        content.addView(p.kit.navRow("What’s new", "New features and fixes in this build") {
+            previousRelease.whatsNew()
         })
         content.addView(p.kit.sectionTitle("Licenses"))
         content.addView(p.kit.navRow("Open-source notices", "Third-party credits and license terms") {

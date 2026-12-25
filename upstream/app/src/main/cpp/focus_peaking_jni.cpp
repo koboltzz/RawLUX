@@ -46,21 +46,62 @@ Java_com_matthew_rawlens_NativeFocusPeaking_displayMaskNative(
     }
     FocusPeakingParams params{};
     params.sensitivity = 0.50f;  // RAWr's live monitoring default.
+    // Estimate high-frequency display noise with a sparse 2x2 diagonal
+    // residual. Flat areas and linear ramps have zero residual. The median
+    // rejects isolated edges. Never lower the original threshold.
+    std::array<int, 256> hist{};
+    int samples = 0;
+    for (int y = 1; y < height; y += 9) {
+        for (int x = 1; x < width; x += 9) {
+            const int i = y * width + x;
+            const float d = std::abs(luma[i] - luma[i-1] - luma[i-width] + luma[i-width-1]);
+            ++hist[std::min(255, int(d * 255.f + .5f))];
+            ++samples;
+        }
+    }
+    if (samples >= 64) {
+        int median = 0, cdf = hist[0];
+        while (cdf * 2 < samples && median < 255) cdf += hist[++median];
+        const float noise = median / (255.f * 1.34898f);
+        params.absoluteNoiseFloor += std::clamp((noise - .012f) * 5.5f, 0.f, .32f);
+    }
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             std::array<float, 9> neighborhood;
+            const int left = x == 0 ? 0 : x - 1;
+            const int right = x == width - 1 ? x : x + 1;
             int n = 0;
             for (int dy = -1; dy <= 1; ++dy) {
                 const int row = std::clamp(y + dy, 0, height - 1) * width;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    neighborhood[n++] = clean[row + std::clamp(x + dx, 0, width - 1)];
-                }
+                neighborhood[n++] = clean[row + left];
+                neighborhood[n++] = clean[row + x];
+                neighborhood[n++] = clean[row + right];
             }
             core[y * width + x] = cpu_reference::focusAlphaFromScore(
                     cpu_reference::focusScore3x3(neighborhood, params), params);
         }
     }
-    cpu_reference::dilateFocusAlpha(core.data(), mask.data(), width, height, 0.25f);
+    // Give full weight to connected edges. Look two pixels away so a hot
+    // pixel's own 3x3 Sobel response cannot count as a continued line.
+    // Reuse the now-unused luma workspace, including at the frame boundary.
+    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+        const int i=y*width+x;
+        const float a=core[i];
+        if (a<0.035f) { luma[i]=0; continue; }
+        if (x<2 || y<2 || x+2>=width || y+2>=height) { luma[i]=a; continue; }
+        float top=0, bottom=0, left=0, right=0;
+        for (int k=-2;k<=2;++k) {
+            top=std::max(top,core[i-2*width+k]);
+            bottom=std::max(bottom,core[i+2*width+k]);
+            left=std::max(left,core[i+k*width-2]);
+            right=std::max(right,core[i+k*width+2]);
+        }
+        const float both=std::max(std::min(top,bottom),std::min(left,right));
+        const float one=std::max(std::max(top,bottom),std::max(left,right));
+        const float support=std::min(1.f,both/.12f);
+        luma[i]=a*(support+(1.f-support)*.16f*std::min(1.f,one/.24f));
+    }
+    cpu_reference::dilateFocusAlpha(luma.data(), mask.data(), width, height, 0.22f);
     for (int i = 0; i < count; ++i) {
         pixels[i] = static_cast<jint>(static_cast<uint32_t>(mask[i] * 255.0f + 0.5f) << 24);
     }

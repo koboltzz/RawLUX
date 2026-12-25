@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lkrl_solver.h"
+#include "lux_sanity.h"
 #include "lkrl_prior.h"
 #include "lkrl_unet.h"
 
@@ -2321,14 +2322,12 @@ bool LiteSolver::solve(const float* frames, int K, int h, int w, std::vector<flo
     const float cl = HalfRound(prm.clip);
     // Bad = non-finite, dilated by 6 px: the overflow also leaves finite garbage next to each NaN and the
     // GPU post passes (gcf, canc) ran before this and smeared it into rings ~5 px out (2 px left visible
-    // rings on My/HDR merged without exposures). No value-range test: merged lamps legitimately exceed
-    // 2 x clip (a range test boxed every street light of IMG_20260921_194618_520).
+    // rings on My/HDR merged without exposures). Check the local reference for finite outliers too.
     std::vector<uint8_t> bm(HWp, 0);
     bool any = false;
     for (size_t q = 0; q < HWp; ++q)
-      for (int c = 0; c < 3; ++c) {
-        const float v = zo[c * HWp + q];
-        if (!std::isfinite(v)) { bm[q] = 1; any = true; break; }
+      if (LuxInvalidPixel(zo, HWp, q, W, s, ref_start, w, h, cl)) {
+        bm[q] = 1; any = true;
       }
     if (any) {
       std::vector<uint8_t> d(bm);
@@ -2360,7 +2359,7 @@ bool LiteSolver::solve(const float* frames, int K, int h, int w, std::vector<flo
     }
     if (bad) {
       if (st) st->nonfinite += bad;
-      std::fprintf(stderr, "lkr-lite: NaN safety net replaced %zu bad pixels in a %dx%d tile\n", bad, W, H);
+      std::fprintf(stderr, "lkr-lite: reference fallback replaced %zu bad pixels in a %dx%d tile\n", bad, W, H);
     }
   }
   // HDR bracket: where no frame saw the scene unclipped (bare lamps, the sun) the solve has no data and

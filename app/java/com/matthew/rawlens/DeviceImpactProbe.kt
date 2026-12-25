@@ -154,6 +154,30 @@ object DeviceImpactProbe {
         installMainWatchdog()
     }
 
+    /** Called on the UI thread when the local diagnostics session ends. */
+    @Synchronized fun uninstall() {
+        stopHeartbeat()
+        frameWindow?.let { stopFrameTracking(it) }
+        if (watchdogInstalled) {
+            runCatching { Looper.getMainLooper().setMessageLogging(null) }
+            watchdogInstalled = false
+            dispatchWhat = null
+            dispatchStartNs = 0L
+        }
+        appContext = null
+        slowOffenders.clear()
+        liveServices.clear()
+        stuckWarned.clear()
+        lastThreadTicks = emptyMap()
+        lastMainCount = mainDispatchCount.get()
+        lastMainMs = mainDispatchMs.get()
+        lastMainLineMs = 0L
+        windowFrames = 0L
+        windowJanky = 0L
+        windowFrozen = 0L
+        windowWorstMs = 0L
+    }
+
     fun setForeground(inForeground: Boolean) {
         foreground = inForeground
     }
@@ -169,30 +193,37 @@ object DeviceImpactProbe {
         watchdogInstalled = true
         runCatching {
             val main = Looper.getMainLooper()
-            var dispatchStartNs = 0L
-            var dispatchWhat: String? = null
             main.setMessageLogging(Printer { line ->
-                if (line.startsWith(">>>>> Dispatching")) {
-                    dispatchStartNs = SystemClock.elapsedRealtimeNanos()
-                    dispatchWhat = line.take(90)
-                } else if (line.startsWith("<<<<< Finished")) {
-                    val tookMs = (SystemClock.elapsedRealtimeNanos() - dispatchStartNs) / 1_000_000
-                    mainDispatchCount.incrementAndGet()
-                    mainDispatchMs.addAndGet(tookMs)
-                    if (tookMs >= MAIN_SLOW_MS) {
-                        val key = slowKey(dispatchWhat ?: "?")
-                        slowOffenders.compute(key) { _, old ->
-                            longArrayOf((old?.get(0) ?: 0L) + 1, (old?.get(1) ?: 0L) + tookMs)
-                        }
-                        // Flood guard: one slow-dispatch line per 5 s max.
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastSlowLogMs.get() >= 5_000L) {
-                            lastSlowLogMs.set(now)
-                            Log.w(TAG, "PERF[main-slow] took=${tookMs}ms ${dispatchWhat ?: ""}")
-                        }
-                    }
-                }
+                if (watchdogInstalled) observeDispatch(line, SystemClock.elapsedRealtimeNanos())
             })
+        }.onFailure { watchdogInstalled = false }
+    }
+
+    private var dispatchStartNs = 0L
+    private var dispatchWhat: String? = null
+
+    /** Main-thread only. The optional printer is removed when diagnostics are disabled. */
+    internal fun observeDispatch(line: String, nowNs: Long) {
+        if (line.startsWith(">>>>> Dispatching")) {
+            dispatchStartNs = nowNs
+            dispatchWhat = line.take(90)
+        } else if (line.startsWith("<<<<< Finished")) {
+            if (dispatchStartNs == 0L) return
+            val tookMs = (nowNs - dispatchStartNs) / 1_000_000
+            mainDispatchCount.incrementAndGet()
+            mainDispatchMs.addAndGet(tookMs)
+            if (tookMs >= MAIN_SLOW_MS) {
+                val key = slowKey(dispatchWhat ?: "?")
+                slowOffenders.compute(key) { _, old ->
+                    longArrayOf((old?.get(0) ?: 0L) + 1, (old?.get(1) ?: 0L) + tookMs)
+                }
+                // Flood guard: one slow-dispatch line per 5 s max.
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastSlowLogMs.get() >= 5_000L) {
+                    lastSlowLogMs.set(now)
+                    Log.w(TAG, "PERF[main-slow] took=${tookMs}ms ${dispatchWhat ?: ""}")
+                }
+            }
         }
     }
 
@@ -202,6 +233,7 @@ object DeviceImpactProbe {
      * a Choreographer chain it never forces vsync or skews the measurement.
      */
     fun startFrameTracking(window: Window) {
+        if (!MemoryLeakDiagnostics.collecting) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Handler(Looper.getMainLooper()).post { startFrameTracking(window) }
             return
@@ -209,7 +241,7 @@ object DeviceImpactProbe {
         if (frameListener != null) return
         windowStartMs = SystemClock.elapsedRealtime()
         val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
-            onFrame(metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1_000_000)
+            if (watchdogInstalled) onFrame(metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1_000_000)
         }
         frameListener = listener
         frameWindow = window
@@ -228,7 +260,7 @@ object DeviceImpactProbe {
         frameListener = null
         frameWindow = null
         runCatching { window.removeOnFrameMetricsAvailableListener(listener) }
-        logJankWindow("foreground")
+        if (MemoryLeakDiagnostics.collecting) logJankWindow("foreground")
     }
 
     private fun onFrame(deltaMs: Long) {
@@ -285,6 +317,7 @@ object DeviceImpactProbe {
     }
 
     fun serviceStarted(name: String) {
+        if (!MemoryLeakDiagnostics.collecting) return
         liveServices[name] = SystemClock.elapsedRealtime()
     }
 
@@ -332,6 +365,7 @@ object DeviceImpactProbe {
 
     /** Storage the app leaves behind (cache, files, session logs). */
     fun auditStorage(context: Context) {
+        if (!MemoryLeakDiagnostics.collecting) return
         val app = context.applicationContext
         Thread({
             runCatching {
@@ -347,10 +381,12 @@ object DeviceImpactProbe {
 
     /** Logs the trim level; the probe itself releases nothing (policy stays in UI code). */
     fun noteTrimMemory(level: Int) {
+        if (!MemoryLeakDiagnostics.collecting) return
         Log.i(TAG, "PERF[trim] ${trimName(level)}")
     }
 
     private fun heartbeat() {
+        if (!MemoryLeakDiagnostics.collecting) return
         val now = SystemClock.elapsedRealtime()
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val selfLine = selfCpuLine(now, cores)

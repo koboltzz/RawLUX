@@ -74,7 +74,7 @@ internal object BurstSharpness {
      * to 2.7 % on a 16-frame burst). The photo then shows a moment half a
      * burst before the shutter press.
      */
-    fun plan(sharpness: List<Double>, minFrames: Int, middleReference: Boolean = false): Plan {
+    fun plan(sharpness: List<Double>, minFrames: Int, middleReference: Boolean = false, longLkr: Boolean = false): Plan {
         require(sharpness.isNotEmpty())
         val count = minOf(REFERENCE_CANDIDATES, sharpness.size)
         // Middle window, leaning to the newer side when it cannot be centred.
@@ -84,8 +84,19 @@ internal object BurstSharpness {
         val rest = sharpness.indices.filter { it != ref }.sortedByDescending { sharpness[it] }
         val refSharp = sharpness[ref]
         val sharpEnough = rest.filter { refSharp <= 0.0 || sharpness[it] >= REJECT_BELOW * refSharp }
-        val keep = if (1 + sharpEnough.size >= minFrames) sharpEnough
-        else rest.take((minFrames - 1).coerceAtLeast(0))
+        val floor = (minFrames - 1).coerceAtLeast(0)
+        val keep = when {
+            sharpEnough.size < floor -> rest.take(floor)
+            !longLkr || sharpness.size < 12 || refSharp <= 0.0 -> sharpEnough
+            else -> {
+                // All entries here are base exposures. Tighten only on a clear
+                // outlier relative to the median too, never for a uniform burst.
+                val cutoff = minOf(refSharp * (.81 + .05 * ((sharpness.size - 12) / 18.0).coerceIn(0.0,1.0)),
+                    sharpness.sorted()[sharpness.size / 2] * .92)
+                val limit = maxOf(floor, sharpness.size - 1 - sharpness.size / 12)
+                sharpEnough.filterIndexed { rank, i -> rank < limit || sharpness[i] >= cutoff }
+            }
+        }
         return Plan(listOf(ref) + keep, rest.filter { it !in keep })
     }
 

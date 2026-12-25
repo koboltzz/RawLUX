@@ -7,10 +7,18 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.Image
 
+/** Shared input to the live and recoverable LK-R paths. No dummy Camera2 objects. */
+internal interface MergeFrame {
+    val result: TotalCaptureResult?
+    val timestampNanos: Long
+    val staged: RawImageView?
+    fun view(): RawImageView
+}
+
 internal data class BufferedRawFrame(
     val image: Image,
-    val result: TotalCaptureResult,
-    val timestampNanos: Long,
+    override val result: TotalCaptureResult,
+    override val timestampNanos: Long,
     val exposureNanos: Long,
     val rollingShutterSkewNanos: Long,
     val motionRadiansPerSecond: Float,
@@ -28,10 +36,11 @@ internal data class BufferedRawFrame(
      * [image] has already gone back to the camera and must not be read;
      * merge code reads [view] instead.
      */
-    val staged: RawImageView? = null
-) {
+    override val staged: RawImageView? = null,
+    val gyroTravel: Float? = null
+) : MergeFrame {
     /** The RAW plane to read: the staged copy when present, else the live Image. */
-    fun view(): RawImageView = staged ?: RawImageView.of(image)
+    override fun view(): RawImageView = staged ?: RawImageView.of(image)
 }
 
 /** Owns every Image added to it. Evicted and rejected images are closed
@@ -62,14 +71,15 @@ internal class RawZslBuffer(private val capacity: Int) {
         result: TotalCaptureResult,
         motionRadiansPerSecond: Float,
         timestampNanos: Long = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp,
-        metadataApproximate: Boolean = false
+        metadataApproximate: Boolean = false,
+        gyroTravel: Float? = null
     ) {
         addSnapshot(
             image, result, timestampNanos,
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
             motionRadiansPerSecond,
-            metadataApproximate
+            metadataApproximate, gyroTravel
         )
     }
 
@@ -82,7 +92,8 @@ internal class RawZslBuffer(private val capacity: Int) {
         exposureNanos: Long,
         rollingShutterSkewNanos: Long,
         motionRadiansPerSecond: Float,
-        metadataApproximate: Boolean = false
+        metadataApproximate: Boolean = false,
+        gyroTravel: Float? = null
     ) {
         val timestamp = timestampNanos
         val duplicate = frames.indexOfFirst { it.timestampNanos == timestamp }
@@ -95,7 +106,7 @@ internal class RawZslBuffer(private val capacity: Int) {
                 exposureNanos,
                 rollingShutterSkewNanos,
                 motionRadiansPerSecond,
-                metadataApproximate
+                metadataApproximate, gyroTravel = gyroTravel
             )
         )
         while (frames.size > capacity) RawImageOwnership.release(frames.removeFirst().image)

@@ -42,11 +42,21 @@ internal object LkrBridge {
     const val STAT_HDR_WHITE = 14
     const val STAT_WORKERS = 15
     const val STAT_ALLOWED_WORKERS = 16
-    const val STATS_SIZE = 17
+    const val STAT_TILE_RESCUES = 17
+    const val STAT_RANGE_RESCUES = 18
+    const val STAT_MOVED_WINDOWS = 19
+    const val STAT_CLIPPED_WINDOWS = 20
+    const val STAT_SCENE_CELLS = 21
+    const val STAT_SCENE_SEAMS = 22
+    const val STAT_SCENE_PIXELS = 23
+    const val STAT_SCENE_BIAS = 24
+    const val STATS_SIZE = 25
 
     @JvmStatic external fun nativeBeginShot(): Long
     @JvmStatic external fun nativeEndShot(token: Long)
     @JvmStatic external fun nativeAwaitShot()
+    @JvmStatic external fun nativeBindQueue(id: Long)
+    @JvmStatic external fun nativeDiscardThrough(id: Long)
     @JvmStatic external fun nativeSetWorkers(workers: Int)
 
     /** Same full-resolution green-gradient score as BurstSharpness.measure; NaN for unsupported buffers. */
@@ -69,7 +79,7 @@ internal object LkrBridge {
         cfa: IntArray, black: FloatArray, white: Float, wb: FloatArray,
         scale: Int, tile: Int, overlap: Int, crop: IntArray?,
         dctPrior: Boolean, stats: FloatArray,
-        tuning: FloatArray?, outWidth: Int, outHeight: Int
+        tuning: FloatArray?, outWidth: Int, outHeight: Int, colorReference: ByteBuffer?, diagnostics: Boolean
     ): ByteBuffer?
 
     /**
@@ -90,7 +100,7 @@ internal object LkrBridge {
         cfa: IntArray, black: FloatArray, white: Float, wb: FloatArray,
         scale: Int, tile: Int, overlap: Int, crop: IntArray?,
         dctPrior: Boolean, stats: FloatArray,
-        tuning: FloatArray?, outWidth: Int, outHeight: Int
+        tuning: FloatArray?, outWidth: Int, outHeight: Int, colorReference: ByteBuffer?, diagnostics: Boolean
     ): ByteBuffer?
 
 

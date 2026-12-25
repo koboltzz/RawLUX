@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lkrl_full.h"
+#include "lux_sanity.h"
+#include "lux_window.h"
+#include "lux_scene.h"
+#include "lux_reference_build.h"
 #include "lkrl_lfc.h"
 #include "lkrl_prior.h"
 
@@ -343,6 +347,9 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
                const PriorFactory& make_prior, std::vector<float>* rgb_out, int* out_w, int* out_h,
                FullStats* st, std::string* err) {
   const double t0 = now_ms();
+  const int64_t photo = x9u::queueTicket();
+  const auto stopping = [photo] { return x9u::discarded(photo); };
+  if (stopping()) { if (err) *err = "cancelled"; return false; }
   FullStats S;
   std::vector<RawFrame> frames = frames_in;   // reordered below: reference first
   const int K = int(frames.size());
@@ -509,6 +516,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
   const bool full_ctx = !coarse_crop && !prm.paper_parity && (g.w < full_grid_c.w || g.h < full_grid_c.h);
   const Grid cg = full_ctx ? full_grid_c : g;
   const int bin = std::max(cg.w, cg.h) >= 2048 ? 4 : 2;
+  LuxScene scene(g.w,g.h,K,prm.tile_lk && !prm.paper_parity && !holdout);
   std::vector<std::array<double, 6>> P(K, {1, 0, 0, 0, 1, 0});
   // Per-frame exposure gain (AE steps inside a burst: up to 4% measured),
   // ratio of medians of the binned grey frames -- an uncompensated step
@@ -605,6 +613,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
   {
     int bw = 0, bh = 0;
     std::vector<float> ref = alignmentGrey(frames[0], &bw, &bh);
+    scene.observe(0,ref.data(),bw,bh,bin,g.x0-cg.x0,g.y0-cg.y0,P[0]);
     const float mref = median_of(ref);
     const LkRef lref = LkPrepare(ref.data(), bh, bw, 3);
     // One thread per frame up to the cores minus the noise fit's (2026-11-20; was half the cores: 7 frames
@@ -734,6 +743,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
             q[5] += q[3] * cox + (q[4] - 1) * coy;
           }
           P[k] = q;
+          if (std::abs(erel[k]-1.f)<.1f) scene.observe(k,mov.data(),w2,h2,bin,g.x0-cg.x0,g.y0-cg.y0,q);
         }
       });
     for (auto& th : pool) th.join();
@@ -753,6 +763,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
         std::fprintf(stderr, "affine %d: %.6f %.6f %.3f %.6f %.6f %.3f gain %.4f\n", k, P[k][0], P[k][1], P[k][2], P[k][3], P[k][4], P[k][5], gain[k]);
   }
   noise_fit.join();
+  scene.finish(S.a,S.b,S.sigma);
   // Green balance map (see BuildGreenMap). LKRL_GEQ=0: off. Applied to the merge data only.
   // Measured on the whole sensor (Bayer-aligned like the phase guides), also in crop runs.
   GreenMap gmap;
@@ -894,6 +905,23 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
   S.prior_gain = sp.prior_gain;
   S.grain = sp.grain;
   const int n = tile, HN = s * n, ovh = s * ov;
+  // Reject a changed reference or bracket even if the caller supplied invalid indices.
+  auto* guide = !holdout && S.ref_index == 0 ? LuxPrepare(prm.lux_reference,prm.lux_capacity,K,
+        rw,rh,g.x0-rx,g.y0-ry,S.a,S.b) : nullptr;
+  if (guide && hdr) for(int id:guide->index)
+    if (!(erel[id]>=.89f && erel[id]<=1.12f)) guide=nullptr;
+  if (guide && hdr && guide->reserved==LX_REF_EXT) {
+    auto* meta=lux_meta(guide);
+    for(int k=0;k<K;k++)if(lux_matched(meta,k) && !(erel[k]>=.89f && erel[k]<=1.12f)){
+        meta->mask[k/32]&=~(1u<<(k%32));--meta->matched;
+    }
+  }
+  std::atomic<long long> guideUs{0};
+  std::atomic<int> movedWindows{0}, clippedWindows{0};
+  // Keep the original frame layout for diagnostics that supply local
+  // displacements in fixed-window coordinates, and for held-out scoring.
+  const bool followMotion = prm.tile_lk && !prm.paper_parity && !holdout &&
+      !std::getenv("LKRL_DENSE_FIELD_DIR") && !std::getenv("LKRL_RAW_TRACE_DIR") && !std::getenv("LKRL_DENSE_FIELD");
   struct TileJob { int gx, gy; bool L, R, T, B; };
   std::vector<TileJob> jobs;
   for (size_t yi = 0; yi < ys.size(); ++yi)
@@ -972,6 +1000,12 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
         const float w = wy * wgt(X, jb.L, jb.R);
         float* o = rgb_data + (size_t(oyy) * *out_w + oxx) * 3;
         const size_t i = size_t(Y) * HN + X;
+        if (scene.active() && !(X%4) && !(Y%4) &&
+            ((jb.L && X<ovh && Y>=ovh && Y<HN-ovh) ||
+             (jb.T && Y<ovh && X>=ovh && X<HN-ovh)) &&
+            std::abs(wcol[s*gx+X]-1.f)<.001f && std::abs(wrow[s*gy+Y]-1.f)<.001f)
+          scene.compare(gx+X/s,gy+Y/s,o,1.f-w,d.x[i],d.x[HW+i],d.x[2*HW+i],
+                        X<ovh?0:1,(X<ovh?gx:gy)+.5f*ov,ov);
         o[0] += w * d.x[i];
         o[1] += w * d.x[HW + i];
         o[2] += w * d.x[2 * HW + i];
@@ -1002,6 +1036,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       }
     }
   };
+  if (stopping()) { if (err) *err = "cancelled"; return false; }
   auto worker = [&](Gpu* wg) {
     x9u::gate().checkpoint();
     const double t_solver = now_ms();
@@ -1042,19 +1077,28 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       const double tprep = now_ms();
       const int gx = jb.gx, gy = jb.gy;
       const double tl0 = now_ms();
+      std::vector<LuxWindow> windows;
+      windows.reserve(K);
+      int moved=0, clipped=0;
       for (int k = 0; k < K; ++k) {
+        windows.push_back(LuxWindowFor(P[k],gx,gy,n,g.w,g.h,ov,k!=0 && followMotion));
+        const int wx=windows.back().x, wy=windows.back().y;
+        if (prm.lux_diagnostics) {
+          moved += wx!=gx || wy!=gy;
+          clipped += windows.back().clipped;
+        }
         float* fk = tf.data() + size_t(k) * n * n;
-        LoadTile(frames[k], g, gx, gy, n, n, black, white, fk);
+        LoadTile(frames[k], g, wx, wy, n, n, black, white, fk);
         if (!gmap.r.empty()) {   // Gr up, Gb down by sqrt(Gb/Gr), map bilinear across the tile; clipped untouched
-          const int sx0 = g.x0 + gx, sy0 = g.y0 + gy;
+          const int sx0 = g.x0 + wx, sy0 = g.y0 + wy;
           const float c00 = std::sqrt(gmap.at(sx0, sy0)), c10 = std::sqrt(gmap.at(sx0 + n - 1, sy0));
           const float c01 = std::sqrt(gmap.at(sx0, sy0 + n - 1)), c11 = std::sqrt(gmap.at(sx0 + n - 1, sy0 + n - 1));
           const float inv = n > 1 ? 1.0f / float(n - 1) : 0.0f;
           for (int ii = 0; ii < n; ++ii) {
-            const int ry = (gy + ii) & 1;   // grid row parity: 0 = R Gr, 1 = Gb B
+            const int ry = (wy + ii) & 1;   // grid row parity: 0 = R Gr, 1 = Gb B
             const float ay = ii * inv, l = c00 + ay * (c01 - c00), r = c10 + ay * (c11 - c10);
             float* row = fk + size_t(ii) * n;
-            for (int jj = ((gx + (ry ? 0 : 1)) & 1); jj < n; jj += 2) {
+            for (int jj = ((wx + (ry ? 0 : 1)) & 1); jj < n; jj += 2) {
               if (row[jj] >= prm.solve.clip) continue;
               const float sg = l + jj * inv * (r - l);
               row[jj] *= ry ? 1.0f / sg : sg;
@@ -1066,6 +1110,10 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
           for (size_t i = 0; i < size_t(n) * n; ++i) fk[i] = fk[i] >= prm.solve.clip ? hdr_mark : fk[i] * gk;
         } else if (gain[k] != 1.0f)   // clipped samples stay clipped (>= clip -> 1)
           for (size_t i = 0; i < size_t(n) * n; ++i) fk[i] = fk[i] >= prm.solve.clip ? 1.0f : fk[i] * gain[k];
+      }
+      if (prm.lux_diagnostics) {
+        movedWindows.fetch_add(moved, std::memory_order_relaxed);
+        clippedWindows.fetch_add(clipped, std::memory_order_relaxed);
       }
       const double tl1 = now_ms();
       std::vector<float>& p = o.p;
@@ -1152,14 +1200,12 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       // wait on the GPU meanwhile). Per-frame results are identical.
       auto align_frame = [&](int k, std::vector<float>& gm) {
         const double pt0 = now_ms();
-        const auto& q = P[k];
-        std::array<double, 6> pt{q[0], q[1], q[0] * gx + q[1] * gy + q[2] - gx,
-                                 q[3], q[4], q[3] * gx + q[4] * gy + q[5] - gy};
+        auto pt=windows[k].local;
         if (k > 0 && prm.tile_lk && !prm.paper_parity) {
           cellGrey(tf.data() + size_t(k) * n * n, gm);
           std::array<double, 6> pg{pt[0], pt[1], pt[2] * 0.5, pt[3], pt[4], pt[5] * 0.5};   // LR -> grey px
           const std::array<double, 6> pr = LkAffine(tref, gm.data(), 30, &pg);
-          if (LkCompareFits(tref, gm.data(), pg, pr).improves())
+          if ((!followMotion || LuxCredibleFit(pg,pr,g2)) && LkCompareFits(tref, gm.data(), pg, pr).improves())
             pt = {pr[0], pr[1], pr[2] * 2.0, pr[3], pr[4], pr[5] * 2.0};
         }
         for (int c = 0; c < 6; ++c) p[k * 6 + c] = float(pt[c]);
@@ -1252,8 +1298,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
         std::vector<std::vector<float>> gms(static_cast<size_t>(K));
         std::vector<std::array<double, 6>> pts(static_cast<size_t>(K)), pgs(static_cast<size_t>(K));
         for (int k = 0; k < K; ++k) {
-          const auto& q = P[k];
-          pts[size_t(k)] = {q[0], q[1], q[0] * gx + q[1] * gy + q[2] - gx, q[3], q[4], q[3] * gx + q[4] * gy + q[5] - gy};
+          pts[size_t(k)] = windows[k].local;
           if (k > 0) {
             cellGrey(tf.data() + size_t(k) * n * n, gms[size_t(k)]);
             const auto& pt = pts[size_t(k)];
@@ -1266,7 +1311,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
         for (int k = 1; k < K; ++k) {
           const auto& pr = jobs[size_t(k - 1)].p;
           const auto& pg = pgs[size_t(k)];
-          if (LkCompareFits(tref, gms[size_t(k)].data(), pg, pr).improves())
+          if ((!followMotion || LuxCredibleFit(pg,pr,g2)) && LkCompareFits(tref, gms[size_t(k)].data(), pg, pr).improves())
             pts[size_t(k)] = {pr[0], pr[1], pr[2] * 2.0, pr[3], pr[4], pr[5] * 2.0};
         }
         for (int k = 0; k < K; ++k)
@@ -1360,7 +1405,10 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       const double t_wait = now_ms();
       std::unique_lock<std::mutex> l(mu);
       // Back-pressure: every waiting result holds a tile image.
-      cv.wait(l, [&] { return failed || ticket == f.ji || pending.size() < 2 * gpus.size(); });
+      cv.wait(l, [&] { return failed || stopping() || ticket == f.ji || pending.size() < 2 * gpus.size(); });
+      // solveEnd has completed. Drain any lagged successor too, but do not
+      // blend or wait for tickets which will never be scheduled.
+      if (stopping()) { cv.notify_all(); return true; }
       S.ms_wait += now_ms() - t_wait;
       if (failed) return false;
       if (!ok) { failed = true; fail_msg = "tile solve failed"; cv.notify_all(); return false; }
@@ -1371,6 +1419,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       S.ms_prior += ss.prior_ms;
       S.ms_init += ss.init_ms;
       S.ms_finish += ss.finish_ms;
+      if (prm.lux_diagnostics) S.tile_rescues += ss.nonfinite;
       S.prior_calls += ss.prior_calls;
       ++S.tiles;
       done.ss = std::move(ss);
@@ -1397,7 +1446,14 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       if (cur.ji >= jobs.size()) break;
       // A shutter request has priority at every tile boundary. Let commands
       // already on the GPU complete. Never cancel a fence or reset the solver.
-      x9u::gate().checkpoint();
+      if (!stopping()) x9u::gate().checkpoint();
+      if (stopping()) {
+        // Break through the normal inflight drain. The prefetch joiner and
+        // all worker joins must finish before the output buffer is freed.
+        std::lock_guard<std::mutex> l(mu);
+        cv.notify_all();
+        break;
+      }
       if (prm.battery_saver) std::this_thread::sleep_for(std::chrono::milliseconds(3));
       if (cur.fail) { std::lock_guard<std::mutex> l(mu); failed = true; fail_msg = "gpu lk"; cv.notify_all(); return; }
       const size_t jn = next.fetch_add(1);
@@ -1481,6 +1537,17 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
             }
         spt.local_init = field.data();
       }
+      if (guide) {
+        const double start=prm.lux_diagnostics ? now_ms() : 0.;
+        const size_t xi=ji%xs.size(),yi=ji/xs.size();
+        // Halfway through the actual overlap, including the final irregular tile.
+        const int ax=xi ? (xs[xi-1]+jb.gx+n)/2 : 0;
+        const int ay=yi ? (ys[yi-1]+jb.gy+n)/2 : 0;
+        const int bx=xi+1<xs.size() ? (xs[xi+1]+jb.gx+n)/2 : g.w;
+        const int by=yi+1<ys.size() ? (ys[yi+1]+jb.gy+n)/2 : g.h;
+        LuxTile(guide,tf.data(),p.data(),spt.local_init,spt.local_fine,n,jb.gx,jb.gy,ax,ay,bx,by,hdr?erel.data():nullptr);
+        if (prm.lux_diagnostics) guideUs.fetch_add(std::llround(1000.*(now_ms()-start)),std::memory_order_relaxed);
+      }
       // Two-phase solve: the GPU fit now; with the NPU prior on, this tile's prior runs while the worker
       // fits its NEXT tile, and the tile is finished / blended one iteration later (lag 1).
       const double ts = now_ms();
@@ -1532,6 +1599,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
     for (size_t w = 1; w < gpus.size(); ++w) th.emplace_back(worker, gpus[w]);
     worker(gpus[0]);
     for (auto& t : th) t.join();
+    if (stopping()) { if (err) *err = "cancelled"; return false; }
     if (std::getenv("LKRL_PREP_LOG"))
       std::fprintf(stderr, "prep cpu ms (summed over threads): tile LK %.0f quadrant LK %.0f patch seed %.0f\n",
                    g_prep_us[0] / 1000.0, g_prep_us[1] / 1000.0, g_prep_us[2] / 1000.0);
@@ -1609,9 +1677,23 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
   {
     static const float lfc_env = std::getenv("LKRL_LFC") ? float(std::atof(std::getenv("LKRL_LFC"))) : -1.0f;
     const float lk = lfc_env >= 0.0f ? lfc_env : (sp.direct_rgb ? 0.0f : prm.lfc_k);
-    // Last NaN guard, always, before the image-wide pass that would spread it (tiles replace theirs).
-    for (size_t i = 0, n3 = size_t(*out_w) * *out_h * 3; i < n3; ++i)
-      if (!std::isfinite(rgb_data[i])) rgb_data[i] = 0.0f;
+    scene.guard(rgb_data,*out_w,*out_h,s,offx,offy,[&](int x,int y,int width,int height,float* patch){
+      LoadTile(frames[0],g,x,y,width,height,black,white,patch);
+    });
+    S.scene_cells=scene.cells; S.scene_seams=scene.seams; S.scene_bias=scene.biasRuns; S.scene_pixels=scene.pixels;
+    S.range_rescues = LuxRangeGuard(rgb_data,*out_w,*out_h,s,offx,offy,g.w,g.h,
+        std::max(S.hdr_white,1.f),[&](int left,int top,float* patch) {
+          const int sx = g.x0+left;
+          for (int j=0;j<6;j++) {
+            const int sy = g.y0+top+j;
+            uint16_t unpacked[6];
+            const uint16_t* row=RowSamples(frames[0],sy,sx,6,unpacked);
+            for (int i=0;i<6;i++) {
+              const int ch=((sy&1)<<1)|((sx+i)&1);
+              patch[j*6+i]=(float(row[i])-black[ch])/std::max(1.f,white-black[ch]);
+            }
+          }
+        });
     if (!sp.no_prior && lk > 0.0f) {
       const double tl = now_ms();
       const float wbf[3] = {wb[0], wb[1], wb[2]};
@@ -1638,6 +1720,15 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
       std::nth_element(over.begin(), over.begin() + (k - 1), over.end(), std::greater<float>());
       S.hdr_white = std::max(S.hdr_white, over[k - 1]);
     }
+  }
+  if (prm.lux_diagnostics) {
+    S.moved_windows=movedWindows.load();
+    S.clipped_windows=clippedWindows.load();
+  }
+  if (guide) {
+    guide->tileUs = int(std::min(2147483647LL,guideUs.load()));
+    guide->outW=*out_w;guide->outH=*out_h;
+    guide->magic=LX_REF_READY;
   }
   S.ms_total = now_ms() - t0;
   if (st) *st = S;

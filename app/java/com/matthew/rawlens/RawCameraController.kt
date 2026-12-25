@@ -208,8 +208,10 @@ class RawCameraController(
 ) {
     private val virtualLensStore = VirtualLensStore(context)
     private val lensListStore = LensListStore(context)
-    @Volatile internal var onLuxAutoHighlights: (() -> Unit)? = null
-    @Volatile internal var onPhotoCaptureAccepted: (() -> Unit)? = null
+    @Volatile internal var onLuxAutoHighlights: ((String) -> Unit)? = null
+    @Volatile internal var onLuxRejections: ((Int,Int) -> Unit)? = null
+    @Volatile internal var onPhotoCaptureAccepted: ((alreadyVibrated: Boolean) -> Unit)? = null
+    @Volatile internal var onLensHandoff: (() -> Unit)? = null
 
     /**
      * Key per-lens settings are stored under: the active virtual lens when it sits on
@@ -242,7 +244,7 @@ class RawCameraController(
     // time so full-resolution CPU/GPU allocation peaks never overlap. The physical
     // queue accepts a complete ZSL DNG selection; hasProcessingCapacity() applies
     // the smaller JPEG-development safety bound.
-    private val writer = PhotoDevelopmentExecutor(MAX_QUEUED_SAVES)
+    private val writer = PhotoDevelopmentExecutor(MAX_QUEUED_SAVES, diskJobs = true)
     // Parallel worker for plain DNG-only saves (no JPEG develop, no AI inference:
     // each job owns an independent DngCreator + MediaStore entry), so a ZSL
     // burst's DNGs are written concurrently and the gap between back-to-back
@@ -258,7 +260,8 @@ class RawCameraController(
     // Includes queued merges and the running development/save. RAW inputs are
     // accounted separately and released immediately after the serial merge.
     private val pendingMergeCount = AtomicInteger(0)
-    private val reservedLkrFrames = AtomicInteger(0)
+    private var burstSpace: LuxSpace.Claim? = null
+    private var activeLocalNoise = false
     private val skipRawPreview = linkedSetOf<Long>()
     private val x9uShot = java.util.concurrent.atomic.AtomicLong(0L)
     // Metering sampler worker: full-resolution Bayer sampling costs hundreds of ms on
@@ -285,19 +288,20 @@ class RawCameraController(
     // Frozen before the camera queues a burst. The next selection cannot rename this shot.
     private var activeBurstSetting = 0
     private var activeAutoHighlights = false
+    private var luxMeter: LuxAutoHighlight.Meter? = null
+    private var activeLuxMeterNote: String? = null
     private var activeAutoFrom: LkrHdrMode? = null
     /** RAW image ↔ capture result matching for forward captures and the ZSL ring. */
     private val pairing = FramePairing(cameraHandler, PairingHost())
     /**
-     * R1: multi-frame forward captures go to the HAL as one captureBurst
-     * ("captured in the minimum amount of time possible, and will not be
-     * interleaved", AOSP CameraCaptureSession) like PhotonCamera,
-     * instead of one still per completed pair. A pipelined burst that loses a
+     * Multi-frame forward captures normally use a single captureBurst.
+     * Interruptible LK-R uses a rolling request window so the next tap can
+     * stop replenishment. A pipelined burst that loses a
      * frame, aborts or times out falls back to the serialized chain on this
      * device and the verdict persists (see [refusePipelinedBursts]).
      */
     private var stillBurstPipelined = !pipelinedBurstsRefusedPersisted()
-    /** The forward capture in flight was submitted as one captureBurst. */
+    /** This capture permits overlapping requests, including windowed LK-R. */
     private var activeBurstPipelined = false
     /** HAL frame numbers of the current forward capture already counted as lost. */
     private val lostForwardFrames = HashSet<Long>()
@@ -375,6 +379,9 @@ class RawCameraController(
     private var camera: CameraDevice? = null
     private val closingDevices = mutableSetOf<CameraDevice>() // Guarded by cameraStateLock.
     private var pendingDeviceOpen: CameraDevice.StateCallback? = null // Camera thread only.
+    private var deviceWaitSince = 0L
+    private var manualPreviewRetryOnly = false
+    @Volatile internal var previewRecoveryAllowed = false
     private var deferredDeviceOpen: Int? = null // Camera thread only.
     private var session: CameraCaptureSession? = null
     private val deviceFaultRecovery = DeviceFaultRecovery()
@@ -465,6 +472,7 @@ class RawCameraController(
     private var selectedCameraId: String? = null
     private var rawCameraIds: List<String> = emptyList()
     private var activePhysicalCameraId: String? = null
+    private var steadyWidthMm = 0f
     private var pinnedPhysicalRoute = false
     private var physical3aRequestKeys = emptySet<CaptureRequest.Key<*>>()
     /**
@@ -554,7 +562,17 @@ class RawCameraController(
     private var zslMeteringTimestampFloor = Long.MIN_VALUE
     private var rawZslCapacity = 0
     private var rawZslTargetFpsRange: Range<Int>? = null
-    private var rawZslRealtimeTimestamps = false
+    @Volatile private var rawZslRealtimeTimestamps = false
+    @Volatile private var gyroClockChecked = false
+    internal fun gyroClockAvailable(): Boolean? =
+        if (gyroClockChecked) rawZslRealtimeTimestamps else null
+    private fun usePrecisionGyro() =
+        rawZslRealtimeTimestamps && rawStreamPreferences.getBoolean(LuxGyro.KEY,false)
+    internal fun refreshGyroRate() {
+        cameraHandler.post {
+            if (running && motionTracker.isRunning()) motionTracker.start(cameraHandler,usePrecisionGyro())
+        }
+    }
     private var rawZslBuffer: RawZslBuffer? = null
     private var rawZslWatchdog: Runnable? = null
     /** Repeating preview exposure capped while a long manual burst runs. */
@@ -596,7 +614,7 @@ class RawCameraController(
     private var heldProgramExposure: SensorExposure? = null
     private var heldProgramGain = 1f
     private val needsFreshStillForHold get() = exposureHoldRequested || touchFocus.holdingIndefinitely
-    private var lastExposureNanos = 10_000_000L
+    @Volatile private var lastExposureNanos = 10_000_000L
     private var lastWbKelvin: Int? = null
     private var metadataFrameCount = 0
     /** Published DNG bit depth + sensor label, so per-frame dynamic white can move the chip when it disagrees with the static key. */
@@ -819,6 +837,8 @@ class RawCameraController(
         val generation = lifecycleGeneration
         cameraHandler.post {
             if (!isCurrent(generation)) return@post
+            resumeDiskJobs(generation)
+            manualPreviewRetryOnly = false
             ladder.resetOpenRetries()
             deviceFaultRecovery.reset()
             if (rawPreviewUnavailable) {
@@ -846,7 +866,14 @@ class RawCameraController(
                 val generation = lifecycleGeneration
                 cameraHandler.post {
                     if (isCurrent(generation)) {
-                        if (viewfinder.isAvailable) restartCameraForConfigurationChange() else stop()
+                        // Losing the system surface while resumed is not an Activity stop.
+                        // Preserve the intent to run so onSurfaceAvailable can reopen us.
+                        stop()
+                        if (!destroyed) {
+                            running = true
+                            lifecycleGeneration++
+                            if (viewfinder.isAvailable) open()
+                        }
                     }
                 }
             }
@@ -871,6 +898,7 @@ class RawCameraController(
         // Rapid lens changes can invalidate an open before onOpened arrives.
         // Wait for that device and any previously active lens to finish closing.
         if (pendingDeviceOpen != null || synchronized(cameraStateLock) { closingDevices.isNotEmpty() }) {
+            if (deferredDeviceOpen == null) deviceWaitSince = SystemClock.elapsedRealtime()
             deferredDeviceOpen = lifecycleGeneration
             return
         }
@@ -960,6 +988,14 @@ class RawCameraController(
             val openCameraId = effectiveRoute.openCameraId
             activePhysicalCameraId = effectiveRoute.physicalCameraId
             characteristics = effectiveRoute.characteristics
+            rawViewfinder?.apply {
+                val sensor = effectiveRoute.characteristics
+                steadyRearLens = sensor.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT
+                steadyWidthMm = sensor.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+                val focal = sensor.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull { it.isFinite() && it > 0f }
+                steadyEquivalent = LuxSteadyPreview.equivalent(focal,steadyWidthMm)
+            }
             hiddenOis.bind(id, characteristics)
             supportsDualRaw() // refresh the cached answer for Settings
             if (id == "0") lapisSessionSpec?.let { LapisRootSession.bind(effectiveRoute.characteristics,it) }
@@ -1044,6 +1080,7 @@ class RawCameraController(
                 val callback = deviceCallback(generation)
                 LensShadingAuto.currentCamera = openCameraId
                 PackageSpoof.cameraManager(context, cameraManager).openCamera(openCameraId, callback, cameraHandler)
+                deviceWaitSince = SystemClock.elapsedRealtime()
                 pendingDeviceOpen = callback
             } catch (failure: IllegalArgumentException) {
                 // Queryable but not openable: hidden/vendor IDs answer
@@ -1099,9 +1136,13 @@ class RawCameraController(
             if (failure.reason == CameraAccessException.CAMERA_DISCONNECTED ||
                 failure.reason == CameraAccessException.CAMERA_ERROR) {
                 recoverDeviceFault(generation, "openCamera: ${cameraAccessReason(failure)}")
-            } else if (running) onState("CAMERA UNAVAILABLE")
+            } else if (running) {
+                manualPreviewRetryOnly = true
+                onState("CAMERA UNAVAILABLE")
+            }
         } catch (failure: SecurityException) {
             opening = false
+            manualPreviewRetryOnly = true
             Log.w(LOG_TAG, "openCamera denied", failure)
             if (running) onState("CAMERA PERMISSION NEEDED")
         }
@@ -1175,7 +1216,10 @@ class RawCameraController(
                     generation, "Camera ${device.id} error $error",
                     retryUnpackedOnStarvation = error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE
                 )
-            } else onState(if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE) "CAMERA IN USE" else "CAMERA ERROR")
+            } else {
+                manualPreviewRetryOnly = true
+                onState(if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE) "CAMERA IN USE" else "CAMERA ERROR")
+            }
         }
         // P4: track clean teardown so a stale device reference can never feed
         // a later session or precapture waiter.
@@ -1394,6 +1438,7 @@ class RawCameraController(
         }
         rawZslRealtimeTimestamps = c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        gyroClockChecked = true
         rawZslBuffer?.clear()
         rawZslBuffer = rawZslCapacity.takeIf { it > 0 }?.let(::RawZslBuffer)?.also { ring ->
             // Focal length in sensor pixels: f(mm) * pixelArrayWidth / physicalWidth(mm).
@@ -1722,7 +1767,9 @@ class RawCameraController(
                     vfMergeQuiet = mergeQuiet
                     activeVf()?.setMonitoringSuspended(mergeQuiet || ispDisplayShown)
                 }
-                val mergeLight = MergeGpuQuiet.light
+                // Keep linear RAW preview, peaking and assist stable throughout the queue.
+                // BGU still backs off. System power, app saver and thermal caps remain active.
+                val mergeLight = MergeGpuQuiet.light && activeVf() !== rawViewfinder
                 if (mergeLight != vfMergeLight) {
                     vfMergeLight = mergeLight
                     activeVf()?.setMergeLight(mergeLight)
@@ -2344,9 +2391,16 @@ class RawCameraController(
      * the HAL queue hard cap so deep rings degrade to a smaller effective
      * ring instead of a rejected session or a dead process.
      */
-    private fun fullReaderMaxImages(): Int =
-        SessionStreamSelection.readerMaxImagesFor(
-            zslRingFrames(), needsBurstReaderBudget())
+    private fun fullReaderMaxImages(): Int {
+        val depth = zslRingFrames()
+        val base = SessionStreamSelection.readerMaxImagesFor(depth, needsBurstReaderBudget())
+        if (!x9uQueueEnabled(mfsrSettings,depth) || photoBinning || rawZslRequested) return base
+        // On a standard reader the six-frame setting is two slots short of the
+        // second burst. Avoid opening a much deeper reader for long selections.
+        return CaptureQueueCapacity.withStagingOverlap(base,depth,
+            SessionStreamSelection.RAW_PREVIEW_RESERVED_SLOTS,
+            SessionStreamSelection.READER_MAXIMAGES_HARD_CAP)
+    }
 
     private fun needsBurstReaderBudget(): Boolean = rawZslRequested ||
         (photoControlsBeforeVideo == null && (hdrPlusSettings.enabled || mfsrSettings.enabled))
@@ -2983,6 +3037,121 @@ class RawCameraController(
     }
 
 
+    @Volatile internal var onLuxShakeCapture: ((Boolean) -> Unit)? = null
+    private val shakeBurst = LuxShakeBurst()
+    private fun endShakeBurst() {
+        if (shakeBurst.end()) onLuxShakeCapture?.invoke(false)
+    }
+    @Volatile internal var onLuxBurstProgress: ((Int,Int) -> Unit)? = null
+    @Volatile internal var onLuxBurstEnd: ((Int,Int) -> Unit)? = null
+    private data class NextPress(val time: Long, val output: CaptureFormat, val orientation: Int,
+        val generation: Int, val cameraId: String?, val dial: CaptureExposureMode)
+    private val retapGate = LuxRetapGate() // UI thread only
+    private var nextPress: NextPress? = null
+    private var luxWindow: LuxBurstWindow? = null
+    private var windowRequests: List<CaptureRequest> = emptyList()
+    @Volatile private var interruptibleId = -1
+    private fun canShortenBurst() = running && !destroyed && interruptibleId != -1
+    // A successful burst can briefly own every reader slot while it is staged.
+    // Reuse the bounded following-shot path until those slots are returned.
+    @Volatile private var handoffAfter = -1
+    internal fun canAcceptRetap() = running && !destroyed && previewRecoveryAllowed &&
+        (interruptibleId >= 0 || (handoffAfter >= 0 && handoffAfter == captureSequence.get()))
+    private var waitingAfter = -1
+    // A retap can arrive on the UI thread during request construction or
+    // behind already posted start callbacks. Signal only its own capture.
+    // The full NextPress and all HAL calls remain on the camera handler.
+    @Volatile private var stopFeedingId = -1
+    private fun currentWindow() = luxWindow?.also {
+        if (stopFeedingId == captureSequence.get()) it.interrupt()
+    }
+
+    /** Run before interpreting long-press, timer or the release-mode toggle.
+     * Merge extra taps during the same drain into a single follow-up shutter. */
+    internal fun requestNextBurst(acknowledge: () -> Unit): Boolean {
+        val token = interruptibleId
+        val after = handoffAfter
+        return retapGate.submit(token, after, { postNextBurst(token,after) }, acknowledge)
+    }
+
+    private fun postNextBurst(token: Int, after: Int): Boolean {
+        val press = NextPress(SystemClock.elapsedRealtimeNanos(),captureFormat,deviceOrientationDegrees,
+            lifecycleGeneration,selectedCameraId,captureExposureMode)
+        val posted = cameraHandler.post {
+            if (!isCurrent(press.generation) || !previewRecoveryAllowed) return@post
+            if (captureSequence.get() == token && luxWindow != null) {
+                luxWindow?.interrupt()
+                endShakeBurst()
+                if (nextPress == null) nextPress = press
+                onState("NEXT SHOT QUEUED")
+            } else if (!captureInProgress.get() &&
+                ((token >= 0 && captureSequence.get() == token+1) || (after >= 0 && captureSequence.get() == after))) {
+                // A tap at the last frame can land on either side of finishCapture().
+                if (waitingAfter != captureSequence.get()) scheduleNextBurst(press,captureSequence.get())
+            }
+        }
+        if (posted && token >= 0) stopFeedingId = token
+        return posted
+    }
+
+    private fun scheduleNextBurst(press: NextPress, after: Int) {
+        val retry = waitingAfter == after
+        if (retry) waitingAfter = -1
+        if (!isCurrent(press.generation) || !previewRecoveryAllowed || press.cameraId != selectedCameraId ||
+            press.dial != captureExposureMode || after != captureSequence.get() || captureInProgress.get() ||
+            !mfsrSettings.isOn(MfsrEngine.LKR) || session == null) return
+        if (SystemClock.elapsedRealtimeNanos() - press.time > 2_000_000_000L) {
+            onState("NEXT SHOT MISSED • CAMERA BUSY")
+            refreshCaptureAvailability()
+        } else if (!hasProcessingCapacity(1,press.output) || !hasMergeCapacity(press.output)) {
+            // A large shot can occupy all reader slots until staging finishes.
+            waitingAfter = after
+            if (!retry) onState("NEXT SHOT QUEUED")
+            cameraHandler.postDelayed({ scheduleNextBurst(press,after) },35L)
+        } else {
+            beginSingleCapture(press.time,lastPreviewSensorTimestamp,press.output,press.orientation, alreadyVibrated = true)
+        }
+    }
+
+    private fun submitLuxGroup(window: LuxBurstWindow) {
+        val span = window.next()
+        if (span.isEmpty()) return
+        if (!activeBurstPipelined) {
+            stillChain.enqueue(windowRequests.subList(span.first, span.last + 1))
+            submitNextStill()
+            return
+        }
+        try {
+            cameraCaptureSequenceActive = true
+            val cameraSession = checkNotNull(session)
+            val callback = checkNotNull(stillChain.callback)
+            val id = if (span.first == span.last) {
+                cameraSession.capture(windowRequests[span.first], callback, cameraHandler)
+            } else {
+                cameraSession.captureBurst(windowRequests.subList(span.first, span.last + 1), callback, cameraHandler)
+            }
+            window.trackSequence(id)
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "LK-R group submission failed", e)
+            endForwardCaptureOnError("CAPTURE ERROR",resumeZsl = true,saveTopupPartial = false)
+        }
+    }
+
+    /** Returns true if the window now owns the next call or has closed. */
+    private fun resolveLuxRequest(arrived: Boolean, base: Boolean = false): Boolean {
+        val window = currentWindow() ?: return false
+        window.resolved(arrived,base)
+        if (arrived && window.received < window.planned) onLuxBurstProgress?.invoke(window.received,window.planned)
+        if (!window.canFinish) {
+            submitLuxGroup(window)
+            return true
+        }
+        activeFramesRemaining.set(0)
+        cancelCaptureTimeout()
+        completeForwardCapture()
+        return true
+    }
+
     private fun postShutter(action: () -> Unit) {
         if (!running || captureInProgress.get() ||
             !shutterDispatchPending.compareAndSet(false, true)) return
@@ -3023,7 +3192,7 @@ class RawCameraController(
      */
     private fun captureHexadeca200(orientationDegrees: Int) {
         if (!hexadecaBusy.compareAndSet(false, true)) return
-        onPhotoCaptureAccepted?.invoke()
+        onPhotoCaptureAccepted?.invoke(false)
         val result = latestPreviewResult
         val gains = result?.get(CaptureResult.COLOR_CORRECTION_GAINS)
         val settings = LapisRootCapture.Settings(
@@ -3100,7 +3269,7 @@ class RawCameraController(
             onState("BURST ERROR")
             return null
         }
-        onPhotoCaptureAccepted?.invoke()
+        onPhotoCaptureAccepted?.invoke(false)
         onState("BURST ×${frames.size} • SAVING")
         return try {
             BurstCrawStore.writeZslRingToCraw(
@@ -3143,7 +3312,7 @@ class RawCameraController(
             burstCrawOrientation = orientationSnapshot
             burstCrawDone = { stats = it; latch.countDown() }
             activePhotoMerge = true
-            onPhotoCaptureAccepted?.invoke()
+            onPhotoCaptureAccepted?.invoke(false)
             captureFrames(count, captureAlreadyStarted = true)
         }
         // postShutter may drop the request (busy); give it a moment to start.
@@ -3334,18 +3503,22 @@ class RawCameraController(
     }
 
     /** Format changes apply only between captures so every frame has one output contract. */
+    fun canChooseNextFormat(): Boolean = !destroyed && !captureInProgress.get()
+
     fun setCaptureFormat(format: CaptureFormat): Boolean {
-        if (captureInProgress.get() || pendingSaveCount.get() > 0) return false
-        if (!isOnCameraThread()) {
-            cameraHandler.post { setCaptureFormat(format) }
-            return true
-        }
+        if (!canChooseNextFormat()) return false
+        // Publish before returning so an immediate shutter press sees the new choice.
+        // Submitted jobs and accepted retaps already own their output snapshot.
         captureFormat = format
-        prewarmHighlightsIfNeeded()
-        // FOLLOW may flip the tonemap (DNG_ONLY <-> JPEG): push so the next sampled
-        // frame renders the contract being saved.
-        pushVfRenderState()
+        if (isOnCameraThread()) updateNextFormat() else cameraHandler.post { updateNextFormat() }
         return true
+    }
+
+    private fun updateNextFormat() {
+        if (destroyed) return
+        prewarmHighlightsIfNeeded()
+        pushVfRenderState()
+        refreshCaptureAvailability()
     }
 
     /** JPEG output choices are frozen with the shutter press, just like capture format. */
@@ -3492,6 +3665,13 @@ class RawCameraController(
 
     fun setMfsrSettings(settings: MfsrSettings): Boolean {
         synchronized(photoModeLock) {
+            // Both controls only change the next solve. Already accepted jobs own
+            // immutable copies. No stream restart or LUT prewarm on this path.
+            if (!captureInProgress.get() && mfsrSettings.nextLkrOutputOnly(settings)) {
+                mfsrSettings = settings
+                cameraHandler.post { republishInfo() }
+                return true
+            }
             if (captureInProgress.get() || pendingSaveCount.get() > 0) {
                 onState("${activeMfsrSettings.label} LOCKED • SAVING")
                 return false
@@ -3528,9 +3708,15 @@ class RawCameraController(
         pressElapsedNanos: Long,
         sensorCutoffSnapshot: Long,
         outputFormat: CaptureFormat,
-        orientationSnapshot: Int
+        orientationSnapshot: Int,
+        alreadyVibrated: Boolean = false
     ) {
         enforceAutoFlashAvailability()
+        // A queued follow-up cannot change to a different capture pipeline.
+        if (alreadyVibrated && (rawZslRequested || flashStillMode != FlashStillMode.OFF || fullSizeStills)) {
+            onState("NEXT SHOT MISSED • MODE")
+            return
+        }
         // P0 flash: ring frames predate the flash, and merge queues would mix
         // flashed and unflashed frames, so a flash press always fires one
         // forward still (metered first under hardware AE) instead of ZSL.
@@ -3625,7 +3811,13 @@ class RawCameraController(
                 retryZslSelectionUntil(deadlineMs)
             }
         } else {
-            if (!beginCapture(outputFormat, requiredSaveSlots = 1, orientationSnapshot = orientationSnapshot)) return
+            val time = if (captureExposureMode == CaptureExposureMode.SHUTTER_PRIORITY)
+                shutterPriorityNanos else selectedExposureNanos
+            val armNext = !fullSizeStills && mfsrSettings.isOn(MfsrEngine.LKR) && !rawZslRequested &&
+                !extendedStillExposure() && !nightModeActive() && flashStillMode == FlashStillMode.OFF &&
+                LuxBurstWindow.canRetap(time)
+            if (!beginCapture(outputFormat, requiredSaveSlots = 1, orientationSnapshot = orientationSnapshot,
+                    armNext = armNext, alreadyVibrated = alreadyVibrated)) return
             if (!fullSizeStills && (activeHdrPlusSettings.enabled || activeMfsrSettings.enabled)) {
                 val count = zslSelectedFrameCount(outputFormat)
                 if (!photoMergeFitsReader(count)) {
@@ -3644,32 +3836,28 @@ class RawCameraController(
         CaptureQueueCapacity.acceptsMerge(pendingMergeCount.get(), pendingFrameSaveCount.get(),
             zslSelectedFrameCount(outputFormat), rawReaderMaxImages,
             SessionStreamSelection.RAW_PREVIEW_RESERVED_SLOTS,
-            maxJobs = mergeQueueLimit(zslSelectedFrameCount(outputFormat)))
+            maxJobs = mergeQueueLimit(zslSelectedFrameCount(outputFormat),outputFormat))
 
-    /** RAM-derived merge queue depth ([MergeMemoryBudget.mergeQueueLimit]). */
-    private fun mergeQueueLimit(frames: Int): Int {
-        val pending = pendingMergeCount.get()
-        if (x9uQueueEnabled(mfsrSettings, frames) &&
-            !Lucid.canQueue(reservedLkrFrames.get(), frames)) return 0
-        if (pending == 0) return 1 // idle: always admit; skip the memory query
-        val reader = rawReader ?: return MergeMemoryBudget.FALLBACK_MERGE_QUEUE
-        val px = reader.width.toLong() * reader.height
-        // LK-R Full 2x outputs 4x the pixels (LkrMerge: FULL_2X, or full-res at 1x zoom).
-        val outputScale = lkrOutputScale(mfsrSettings)
-        val headroom = MergeMemoryBudget.systemHeadroomBytes(context)
-        val ramLimit = MergeMemoryBudget.mergeQueueLimit(headroom, pending, px, frames, outputScale)
-        val limit = if (x9uQueueEnabled(mfsrSettings, frames)) X9uPolicy.limit(
-            ramLimit, headroom, context.cacheDir.usableSpace, MergeMemoryBudget.stagedBurstBytes(px, frames)
-        ) else ramLimit
-        if (limit != lastMergeQueueLimit) {
-            lastMergeQueueLimit = limit
-            Log.i(LOG_TAG, "merge queue limit $limit (in flight $pending, ${frames}x${px / 1_000_000}MP, " +
-                MergeMemoryBudget.describeSystem(context) + ")")
-        }
-        return limit
+    private fun diskCost(frames: Int, format: CaptureFormat): LuxSpace.Cost? {
+        if (!x9uQueueEnabled(mfsrSettings,frames) || photoBinning) return null
+        val reader = rawReader ?: return null
+        return LuxSpace.estimate(reader.width.toLong()*reader.height,frames,lkrOutputScale(mfsrSettings),format,true)
     }
-    @Volatile private var lastMergeQueueLimit = -1
 
+    /** Only the serial merge has a complete working set. Pending disk jobs
+     * cost their actual stored bytes and the reserved future output. */
+    private fun mergeQueueLimit(frames: Int, format: CaptureFormat): Int {
+        val pending = pendingMergeCount.get()
+        diskCost(frames,format)?.let { cost ->
+            val fits = LuxSpace.global.fits(context.noBackupFilesDir.usableSpace,cost,
+                MergeMemoryBudget.systemHeadroomBytes(context))
+            return if (fits) Int.MAX_VALUE else 0
+        }
+        if (pending == 0) return 1
+        val reader = rawReader ?: return MergeMemoryBudget.FALLBACK_MERGE_QUEUE
+        return MergeMemoryBudget.mergeQueueLimit(MergeMemoryBudget.systemHeadroomBytes(context),pending,
+            reader.width.toLong()*reader.height,frames,lkrOutputScale(mfsrSettings))
+    }
     private fun lkrOutputScale(settings: MfsrSettings): Int =
         if (settings.enabled && settings.engine == MfsrEngine.LKR &&
             (settings.lkrZoom == LkrZoom.FULL_2X || (settings.lkrFullRes && settings.lkrZoom == LkrZoom.X1))) 2 else 1
@@ -3821,7 +4009,9 @@ class RawCameraController(
     private fun beginCapture(
         outputFormat: CaptureFormat,
         requiredSaveSlots: Int,
-        orientationSnapshot: Int = deviceOrientationDegrees
+        orientationSnapshot: Int = deviceOrientationDegrees,
+        armNext: Boolean = false,
+        alreadyVibrated: Boolean = false
     ): Boolean {
         if (captureInProgress.get() || rawPreviewUnavailable) return false
         if (exposureHoldRequested && !exposureHoldConfirmed) {
@@ -3842,7 +4032,15 @@ class RawCameraController(
         // after consecutive zero-pair captures) keys off pairs produced by THIS
         // press, never a previous one.
         captureSequence.incrementAndGet()
-        onPhotoCaptureAccepted?.invoke()
+        // An exposure ramp or a waiting image from before the press must
+        // never override the metered pair frozen for this shot.
+        cancelProgramRampTick()
+        clearPendingMetering()
+        // The forward chain allocates its id before submitting requests on this handler.
+        // Arm early enough to accept a tap while Camera2 builders are still being prepared.
+        handoffAfter = -1
+        if (armNext) interruptibleId = captureSequence.get() + 1
+        onPhotoCaptureAccepted?.invoke(alreadyVibrated)
         chainPairedAny = false
         onCaptureEnabled(false)
         activeCaptureFormat = outputFormat
@@ -3854,7 +4052,14 @@ class RawCameraController(
         activeCaptureExposureMode = captureExposureMode
         activeBurstSetting = rawZslFrameCount
         activeAutoFrom = null
-        activeAutoHighlights = LkrTuning.prefs(context).getBoolean(LuxAutoBracket.KEY, false)
+        activeLuxMeterNote = null
+        val lab = LkrTuning.prefs(context)
+        activeAutoHighlights = lab.getBoolean(LuxAutoBracket.KEY, true)
+        activeLocalNoise = lab.getBoolean(LuxDiskQueue.LOCAL,false)
+        burstSpace?.done()
+        burstSpace = diskCost(zslSelectedFrameCount(outputFormat),outputFormat)?.let {
+            LuxSpace.global.reserve(it, LuxDiskQueue.liveEnabled(lab))
+        }
         activeAdaptiveExposure = SharedAdaptiveExposure()
         synchronized(photoModeLock) {
             activeJpegOutputSettings = jpegOutputSettings
@@ -4115,6 +4320,11 @@ class RawCameraController(
         return object : HdrPlusZslSaveJob.Host, RawFrameSaveJob.Host by base {
             override fun hdrPlusProcessor(): HdrPlusMerge = this@RawCameraController.hdrPlusProcessor()
             override fun gyroRunning(): Boolean = motionTracker.isRunning()
+            override fun reportSelection(used: Int, total: Int) {
+                if (used in 1 until total) cameraHandler.post {
+                    if (isCurrent(saveGeneration)) onLuxRejections?.invoke(used, total)
+                }
+            }
             override fun releaseInputs() = releaseInputs.invoke()
             // The retained AMaZE session holds its EGL context, programs and
             // ~220 MB of scratch textures between saves; on Adreno the context
@@ -4169,7 +4379,7 @@ class RawCameraController(
                 closeRetiredRawReaders()
                 val ready = refreshCaptureAvailability()
                 if (ready && x9uQueue && pendingMergeCount.get() > 0)
-                    onState("READY • ${pendingMergeCount.get()} IN QUEUE")
+                    onState("READY")
                 resumeRawZslIfIdle()
             }
         }
@@ -4185,8 +4395,203 @@ class RawCameraController(
         boundPhysicalId = activePhysicalCameraId.takeIf { pinnedPhysicalRoute },
         luxJpeg = LuxJpeg.read(context),
         requestedBurst = activeBurstSetting.takeIf { it > 0 },
-        autoFrom = activeAutoFrom
+        autoFrom = activeAutoFrom,
+        meterNote = activeLuxMeterNote
     )
+
+    /** Disk tickets own only a directory name. FutureTask clears the staging
+     * closure on completion so even a long queue cannot retain closed Images. */
+    private class DiskTicket(val file: LuxFileJob? = null, val fallback: (() -> Unit)? = null,
+                             private val drop: (() -> Unit)? = null) {
+        // Called only by the owning writer after staging, decoding and any GPU work have ended.
+        fun discard() {
+            drop?.invoke()
+            file?.finish()
+        }
+    }
+
+    private fun stageBurst(selected: List<BufferedRawFrame>, c: CameraCharacteristics,
+                           recipe: LuxRecipe, id: String, orientation: Int, claim: LuxSpace.Claim,
+                           generation: Int, ticket: Long): java.util.concurrent.FutureTask<DiskTicket> {
+        val measurement = LuxLensMeasurements.startShot(LkrTuning.prefs(context))
+        val n = selected.size
+        pendingFrameSaveCount.addAndGet(n)
+        val returned = AtomicBoolean()
+        fun release() {
+            if (!returned.compareAndSet(false,true)) return
+            selected.forEach { frame ->
+                runCatching { RawImageOwnership.release(frame.image) }
+                    .onFailure { Log.w(LOG_TAG,"Could not return RAW image",it) }
+            }
+            cameraHandler.post {
+                pendingFrameSaveCount.addAndGet(-n)
+                closeRetiredRawReaders()
+                if (refreshCaptureAvailability() && pendingMergeCount.get()>0)
+                    onState("READY")
+                resumeRawZslIfIdle()
+            }
+        }
+        val future = java.util.concurrent.FutureTask(java.util.concurrent.Callable {
+            val file = try {
+                RawLuxProgress.checkpoint(ticket)
+                val views = selected.map { it.view() }
+                val options = recipe.options
+                val info = selected.mapIndexed { i, frame ->
+                    val v = views[i]
+                    val meta = RawFrameMetadataFactory.capture(id,v,c,frame.result,orientation,
+                        levelOverrides=options.dngOverrides,boundPhysicalId=options.boundPhysicalId)
+                    LuxPlaneInfo(meta,frame.timestampNanos,frame.motionRadiansPerSecond,frame.metadataApproximate,
+                        v.format,v.rowStride,v.pixelStride,0,0,frame.gyroTravel.takeIf { options.luxJpeg.gyro })
+                }
+                LuxDiskQueue.commit(LuxDiskQueue.root(context),recipe,views,info,claim.cost.output,
+                    claim.compress, ticket, fast = false,
+                    diagnostics = measurement != null && LuxLensMeasurements.active(LkrTuning.prefs(context), measurement))
+                    .also { it.diagnostics = measurement }
+            } catch (stop: LuxDiscarded) {
+                release()
+                return@Callable DiskTicket()
+            } catch (e: Throwable) {
+                Log.w(LOG_TAG,"Queue write failed. Developing from original camera buffers",e)
+                null
+            }
+            if (file != null) {
+                claim.staged()
+                release()
+                DiskTicket(file)
+            } else DiskTicket(drop = ::release, fallback = {
+                try {
+                    check(MfsrZslSaveJob(context,zslMergeJobHost(generation,::release)).run(
+                        selected,recipe.settings,c,orientation,id,recipe.format,recipe.look,recipe.denoise,
+                        recipe.shutter,recipe.gps,recipe.options,recipe.hdrTail,recipe,
+                        times = LuxLensMeasurements.resumeShot(LkrTuning.prefs(context),measurement)))
+                } finally { release() }
+            })
+        })
+        try { mergeInputStager.execute(future) }
+        catch (_: RejectedExecutionException) { future.run() }
+        return future
+    }
+
+    private fun developFile(file: LuxFileJob, generation: Int) = LuxPublish.during(file) {
+        val archive = LuxDiskQueue.readIndex(file)
+        val recipe = archive.recipe
+        val format = recipe.format
+        if ((!format.includesDng || LuxPublish.published(context,"dng")) &&
+            (!format.includesJpeg || LuxPublish.published(context,"photo"))) {
+            file.finish()
+            return@during
+        }
+        val storage = if (!archive.live) "Original RAW" else when (file.liveCodec) {
+            CrawWriter.CODEC_LIVE_V1 -> "CRAW Live v1"
+            CrawWriter.CODEC_LIVE -> "CRAW Live v2"
+            else -> "CRAW Live"
+        }
+        // The opt-in belongs to this shot. Do not start collecting an older queued shot
+        // after enabling diagnostics, or revive a previous session after a toggle.
+        val times = LuxLensMeasurements.resumeShot(LkrTuning.prefs(context),file.diagnostics)?.apply {
+            if (file.readyNs != 0L) queueWaitMs = (System.nanoTime() - file.readyNs) / 1_000_000L
+            queuedBytes = (if (archive.live) file.craw else file.raw).length()
+            rawBytes = file.originalBytes
+            storeMs = file.storeMs
+            codec = if (!archive.live) "original" else when (file.liveCodec) {
+                CrawWriter.CODEC_LIVE_V1 -> "v1"
+                CrawWriter.CODEC_LIVE -> "v2"
+                else -> "recovered"
+            }
+        }
+        val first = archive.frames.first().meta
+        if (times != null) Log.i(LOG_TAG,"LK-R $storage, ${file.count} frames, ${first.imageWidth}×${first.imageHeight}")
+        // Evict old GL scratch before allocating the active job's RAW16 buffers.
+        val hostForCache = zslMergeJobHost(generation) {}
+        hostForCache.releaseDevelopCaches()
+        val loadStart = if (times != null) SystemClock.elapsedRealtime() else 0L
+        LuxDiskQueue.load(file,archive).use { loaded ->
+            times?.readMs = SystemClock.elapsedRealtime() - loadStart
+            if (recipe.fixHot) runCatching {
+                val planes = loaded.frames.map { it.view() }
+                HotPixelMap.lookup(recipe.hotKey)?.let { entry ->
+                    planes.forEach { HotPixelMap.patch(it,entry) }
+                }
+                times?.hotPatchMs = SystemClock.elapsedRealtime() - loadStart - times.readMs
+                val fresh = HotPixelMap.learnFromBurst(planes,recipe.hotKey,recipe.hotPeriod,recipe.handheld)
+                times?.hotNew = fresh
+                times?.hotLearnMs = SystemClock.elapsedRealtime() - loadStart - times.readMs - times.hotPatchMs
+            }.onFailure { Log.w(LOG_TAG,"Hot-pixel correction unavailable",it) }
+            times?.hotMs = SystemClock.elapsedRealtime() - loadStart - times.readMs
+            // Keep the frame metadata list alive for the JPEG provenance after releasing pixels.
+            val source = loaded.frames.toList()
+            val saved = MfsrZslSaveJob(context,zslMergeJobHost(generation,loaded::close)).run(
+                source,recipe.settings,null,first.exifOrientation,first.cameraId,format,recipe.look,recipe.denoise,
+                recipe.shutter,recipe.gps,recipe.options,recipe.hdrTail,recipe,storage,times)
+            check(saved) { "LK-R failed, retaining complete burst" }
+        }
+        file.finish()
+    }
+
+    private fun submitDisk(n: Int, claim: LuxSpace.Claim, staged: java.util.concurrent.FutureTask<DiskTicket>,
+                           generation: Int, ticket: Long = RawLuxProgress.queue.admit(n)) {
+        pendingMergeCount.incrementAndGet()
+        beginPendingSave()
+        fun finish() {
+            claim.done()
+            endPendingSave()
+            pendingMergeCount.decrementAndGet()
+            cameraHandler.post {
+                refreshCaptureAvailability()
+                resumeRawZslIfIdle()
+                publishRawZslStatus()
+            }
+        }
+        try {
+            writer.execute {
+                var owned: DiskTicket? = null
+                try {
+                    RawLuxProgress.begin(ticket,LkrTuning.prefs(context).getBoolean(X9uPolicy.SAVER,false))
+                    // Always join the staging future. It might still own HAL buffers.
+                    val item = staged.get()
+                    owned = item
+                    RawLuxProgress.checkpoint()
+                    val file = item.file
+                    if (file != null) {
+                        LkrBridge.nativeAwaitShot()
+                        RawLuxProgress.checkpoint()
+                        developFile(file,generation)
+                    } else requireNotNull(item.fallback).invoke()
+                } catch (failure: Throwable) {
+                    if (!RawLuxProgress.queue.seal(ticket)) {
+                        owned?.discard()
+                    } else {
+                        val ready = owned?.file != null
+                        Log.e(LOG_TAG,"LK-R development failed, saved input=$ready",failure)
+                        cameraHandler.post { if (isCurrent(generation))
+                            onState(if (ready) "LK-R SAVED FOR RETRY" else "LK-R SAVE FAILED") }
+                    }
+                } finally {
+                    RawLuxProgress.finish(ticket)
+                    finish()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Teardown raced the shutter. A committed job is picked up on the next launch.
+            Thread({
+                try {
+                    val item = staged.get()
+                    if (RawLuxProgress.queue.seal(ticket)) item.fallback?.invoke()
+                    else item.discard()
+                } finally { RawLuxProgress.queue.finish(ticket,true); finish() }
+            },"RawLUXFinalStage").start()
+        }
+    }
+
+    private fun resumeDiskJobs(generation: Int) {
+        for (file in LuxDiskQueue.recover(LuxDiskQueue.root(context))) {
+            val claim = LuxSpace.global.reserve(LuxSpace.Cost(0,file.outputReserve),false)
+            claim.staged()
+            val staged = java.util.concurrent.FutureTask(java.util.concurrent.Callable { DiskTicket(file) })
+            staged.run()
+            submitDisk(file.count,claim,staged,generation)
+        }
+    }
 
     private fun saveMfsrMerge(selected: List<BufferedRawFrame>, hdrTail: Int = 0) {
         val settings = activeMfsrSettings
@@ -4204,13 +4609,30 @@ class RawCameraController(
         val captureGps = gpsLocation()
         val saveSettings = zslMergeSaveSettings(cameraId)
         val saveGeneration = lifecycleGeneration
+        if (x9uQueueEnabled(settings,selected.size) && photoBinner() == null) {
+            val first = selected.first().image
+            val lab = LkrTuning.prefs(context)
+            val claim = burstSpace ?: LuxSpace.global.reserve(LuxSpace.estimate(first.width.toLong()*first.height,
+                selected.size,lkrOutputScale(settings),outputFormat,true), LuxDiskQueue.liveEnabled(lab))
+            burstSpace = null
+            val recipe = LuxRecipe(settings,outputFormat,outputSettings,captureDenoiseSettings,captureTimeMillis,
+                captureGps,saveSettings,hdrTail,LkrTuning.overrides(context)?.copyOf(),
+                lab.getBoolean(X9uBurst.KEY_ADAPTIVE,true),activeLocalNoise,
+                hotPixelKey(first.format,first.width,first.height),hotPixelPeriod(first.width,first.height),
+                selected.map { it.motionRadiansPerSecond }.sorted()[selected.size/2] > HANDHELD_RAD_PER_S,
+                HotPixelMap.mergeFix)
+            val ticket = RawLuxProgress.queue.admit(selected.size)
+            val staged = stageBurst(selected,c,recipe,cameraId,orientation,claim,saveGeneration,ticket)
+            submitDisk(selected.size,claim,staged,saveGeneration,ticket)
+            return
+        }
         pendingMergeCount.incrementAndGet()
         pendingFrameSaveCount.addAndGet(selected.size)
         val inputs = mergeInputs(selected, keepSourceBurst = settings.keepSourceBurst,
             outputScale = lkrOutputScale(settings), x9uQueue = x9uQueueEnabled(settings, selected.size))
         val isLkr = settings.isOn(MfsrEngine.LKR)
+        val measurement = if (isLkr) LuxLensMeasurements.startShot(LkrTuning.prefs(context)) else null
         val ticket = if (isLkr) RawLuxProgress.queue.admit(selected.size) else null
-        if (isLkr) reservedLkrFrames.addAndGet(selected.size)
         fun releaseInputs() = inputs.release()
         beginPendingSave()
         if (outputFormat.includesJpeg) beginJpegProcessing()
@@ -4220,17 +4642,24 @@ class RawCameraController(
         val job = OwnedCaptureJob(releasedOwnership) {
             try {
                 if (ticket != null) {
-                    RawLuxProgress.begin(ticket)
+                    RawLuxProgress.begin(ticket, LkrTuning.prefs(context).getBoolean(X9uPolicy.SAVER, false))
+                    RawLuxProgress.checkpoint()
                     LkrBridge.nativeAwaitShot()
+                    RawLuxProgress.checkpoint()
                 }
+                val times = measurement?.let { LuxLensMeasurements.resumeShot(LkrTuning.prefs(context),it) }
+                if (times != null) times.queueWaitMs = (System.nanoTime() - times.stageStartNs) / 1_000_000L
                 MfsrZslSaveJob(context, zslMergeJobHost(saveGeneration, ::releaseInputs)).run(
                     inputs.frames(), settings, c, orientation, cameraId,
                     outputFormat, outputSettings, captureDenoiseSettings,
-                    captureTimeMillis, captureGps = captureGps, saveSettings = saveSettings, hdrTail = hdrTail
+                    captureTimeMillis, captureGps = captureGps, saveSettings = saveSettings, hdrTail = hdrTail,
+                    times = times
                 )
             } catch (failure: Exception) {
-                Log.e(LOG_TAG, "${settings.label} save failed", failure)
-                onState("${settings.label} ERROR")
+                if (failure !is LuxDiscarded) {
+                    Log.e(LOG_TAG, "${settings.label} save failed", failure)
+                    onState("${settings.label} ERROR")
+                }
             } catch (oom: OutOfMemoryError) {
                 Log.e(LOG_TAG, "${settings.label} save out of memory", oom)
                 onState("${settings.label} ERROR")
@@ -4238,7 +4667,6 @@ class RawCameraController(
                 if (outputFormat.includesJpeg) endJpegProcessing()
                 if (ticket != null) {
                     RawLuxProgress.finish(ticket)
-                    reservedLkrFrames.addAndGet(-selected.size)
                 }
                 endPendingSave()
                 cameraHandler.post {
@@ -4255,7 +4683,6 @@ class RawCameraController(
             job.cancelBeforeRun()
             if (ticket != null) {
                 RawLuxProgress.queue.finish(ticket, rejected = true)
-                reservedLkrFrames.addAndGet(-selected.size)
             }
             if (outputFormat.includesJpeg) endJpegProcessing()
             endPendingSave()
@@ -4429,16 +4856,14 @@ class RawCameraController(
     /** Takes ownership of one freshly captured top-up frame (Image + result). */
     private fun accumulateTopupFrame(image: Image, result: TotalCaptureResult) {
         val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp
-        // The motion tracker is stopped across forward captures, so per-frame
-        // gyro integration is unavailable here; scoring already happened at
-        // selection time and sidecars key off timestamps, making 0 safe.
+        // The optional gyro score is separate from the ZSL ring's live score.
         topupFrames += BufferedRawFrame(
             image,
             result,
             timestamp,
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
-            0f
+            0f, gyroTravel = gyroForShot(timestamp,result)
         )
     }
 
@@ -4663,16 +5088,42 @@ class RawCameraController(
                     }
             } else null
             val mergeAeLock = activePhotoMerge && mergeExposure == null
-            if (mergeExposure != null && !activeHdrBracket && !nightModeActive() && burstCrawTarget == null) {
-                val resolved = LuxAutoBracket.resolve(activeAutoHighlights, activeMfsrSettings,
-                    activeCaptureExposureMode, mergeExposure.iso, frameCount)
-                if (resolved != activeMfsrSettings.lkrHdr) {
-                    activeAutoFrom = activeMfsrSettings.lkrHdr
-                    activeMfsrSettings = activeMfsrSettings.copy(lkrHdr = resolved)
+            val autoPlan = if (mergeExposure != null && activePhotoMerge && !activeHdrBracket &&
+                !nightModeActive() && burstCrawTarget == null &&
+                LuxAutoHighlight.active(activeAutoHighlights, activeMfsrSettings, activeCaptureExposureMode)) {
+                val c = characteristics
+                val times = c?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                val isos = c?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                val now = SystemClock.elapsedRealtime()
+                val sample = luxMeter?.takeIf { it.matches(lifecycleGeneration, selectedCameraId, now, mergeExposure) }
+                val steady = motionTracker.isRunning() && motionTracker.bufferedSampleCount() > 2 &&
+                    motionTracker.currentMotion() < .025f
+                activeAutoFrom = activeMfsrSettings.lkrHdr
+                activeMfsrSettings = activeMfsrSettings.copy(lkrHdr = LkrHdrMode.HIGHLIGHTS)
+                val sensorTime = (times?.lower ?: mergeExposure.exposureNanos)..(times?.upper ?: mergeExposure.exposureNanos)
+                val sensorIso = (isos?.lower ?: mergeExposure.iso)..(isos?.upper ?: mergeExposure.iso)
+                val shortForMotion = activeCaptureFormat.includesJpeg && activeDevelopedFormat==DevelopedFormat.JPEG &&
+                    !extendedStill && !topupActive && !activeDualRaw && !rawZslRequested &&
+                    flashStillMode==FlashStillMode.OFF && LkrTuning.prefs(context).getBoolean(LuxMotion.KEY,false)
+                val highlight = LuxAutoHighlight.plan(frameCount,mergeExposure,sample,sensorTime,sensorIso,steady)
+                LuxSubject.plan(highlight,shortForMotion,mergeExposure,sample,now-(sample?.elapsedMs ?: 0L),
+                    steady,sensorTime,sensorIso).also {
+                    if (LuxLensMeasurements.enabled(LkrTuning.prefs(context))) {
+                        activeLuxMeterNote = LuxAutoHighlight.decision(it,sample,luxMeter?.let { m -> now-m.elapsedMs })
+                        Log.i(LOG_TAG,"Auto Highlight $activeLuxMeterNote")
+                    }
                 }
-            }
-            val stops = X9uBurst.forward(activeCaptureExposureMode, activeMfsrSettings,
+            } else null
+            val plannedStops = autoPlan?.stops ?: X9uBurst.forward(activeCaptureExposureMode, activeMfsrSettings,
                 frameCount, mergeExposure, burstCrawTarget != null, nightModeActive())
+            val quickLkr = activePhotoMerge && activeMfsrSettings.isOn(MfsrEngine.LKR) &&
+                !activeHdrBracket && !extendedStill && !nightModeActive() && !topupActive &&
+                !activeDualRaw && burstCrawTarget == null && !rawZslRequested &&
+                flashStillMode == FlashStillMode.OFF && frameCount >= 2
+            val manualTime = if (activeCaptureExposureMode == CaptureExposureMode.SHUTTER_PRIORITY)
+                shutterPriorityNanos else selectedExposureNanos
+            val windowed = quickLkr && LuxBurstWindow.canRetap(manualTime)
+            val stops = if (windowed) LuxBurstWindow.shortFirst(plannedStops) else plannedStops
             val isLiveBracket = stops.any { it != 0f }
             if (isLiveBracket) Log.i(LOG_TAG, "LK-R fresh HDR $activeCaptureExposureMode EV=${stops.joinToString()}")
             val requests = List(frameCount) { frameIndex ->
@@ -4737,6 +5188,20 @@ class RawCameraController(
             }
             onState(if (isLiveBracket) "LK-R HDR ×$frameCount"
                 else if (frameCount == 1) "CAPTURING" else "BURST ×$frameCount")
+            endShakeBurst()
+            if (activePhotoMerge && frameCount > 1 && rawViewfinder?.steadyEnabled == true) {
+                // Use actual request times for brackets. With hardware AE the sensor
+                // defaults in the request are ignored, so use the metered base.
+                val baseNs = mergeExposure?.exposureNanos ?: lastExposureNanos
+                val times = LongArray(requests.size) { i ->
+                    val r = requests[i]
+                    if (r.get(CaptureRequest.CONTROL_AE_MODE) == CaptureRequest.CONTROL_AE_MODE_OFF)
+                        r.get(CaptureRequest.SENSOR_EXPOSURE_TIME) ?: baseNs
+                    else baseNs
+                }
+                shakeBurst.plan(captureId, rawViewfinder?.steadyEquivalent ?: 0f,
+                    baseNs,mergeExposure?.iso ?: lastIso,latestSensorValue(CaptureResult.LENS_APERTURE),times)
+            }
             // Budget the initial/burst deadline for the requested exposures.
             // Serialized chains replace it with a per-frame watchdog when
             // submitting each request, accounting for HAL scheduling delays.
@@ -4752,7 +5217,19 @@ class RawCameraController(
             val callback = captureCallback(generation, captureId)
             stillChain.begin(callback)
             activeBurstPipelined = pipelined
-            if (pipelined) {
+            if (!windowed && canShortenBurst()) {
+                interruptibleId = -1
+                onCaptureEnabled(false)
+            }
+            if (windowed) {
+                luxWindow = LuxBurstWindow(frameCount,pipelined)
+                onLuxBurstProgress?.invoke(0,frameCount)
+                windowRequests = requests
+                interruptibleId = captureId
+                submitLuxGroup(checkNotNull(currentWindow()))
+                if (luxWindow == null) return
+                onCaptureEnabled(false)
+            } else if (pipelined) {
                 cameraCaptureSequenceActive = true
                 currentSession.captureBurst(requests, callback, cameraHandler)
             } else {
@@ -4760,7 +5237,9 @@ class RawCameraController(
                 submitNextStill()
             }
             Log.i(LOG_TAG, "RAW capture submitted id=$captureId frames=$frameCount")
-            if (activeAutoFrom != null && (isLiveBracket || activeHdrBracket)) onLuxAutoHighlights?.invoke()
+            if (autoPlan != null) onLuxAutoHighlights?.invoke(autoPlan.message)
+            else if (activeAutoFrom != null && activeHdrBracket)
+                onLuxAutoHighlights?.invoke("Auto Highlight · ZSL · Highlights only")
 
         } catch (_: CameraAccessException) {
             endForwardCaptureOnError("CAPTURE ERROR", resumeZsl = true, saveTopupPartial = false)
@@ -5728,8 +6207,12 @@ class RawCameraController(
         if (ettrDue) ettr.lastUpdateMs = now
         val generation = lifecycleGeneration
         val sampleTimestamp = image.timestamp
+        val sampleShot = captureSequence.get()
         val meteringMode = programAeProfile.metering
         val meteringLevels = dngMetadataOverrides(selectedCameraId)
+        val motionHint = programDue && mfsrSettings.isOn(MfsrEngine.LKR) &&
+            captureFormat.includesJpeg && developedFormat == DevelopedFormat.JPEG &&
+            LkrTuning.prefs(context).getBoolean(LuxMotion.KEY,false)
         try {
         meteringExecutor.execute {
             try {
@@ -5738,9 +6221,9 @@ class RawCameraController(
                 // sparse region-cropped path, which shares one sample when both
                 // loops are due.
                 val sample = sampleSafely("metering") {
-                    if (ettrDue) RawEttrSampler.sample(image, cameraCharacteristics, frameResult, meteringLevels)
+                    if (ettrDue) RawEttrSampler.sample(image, cameraCharacteristics, frameResult, meteringLevels, motionHint)
                     else RawEttrSampler.sampleProgram(
-                        image, cameraCharacteristics, meteringMode, frameResult, meteringLevels
+                        image, cameraCharacteristics, meteringMode, frameResult, meteringLevels, motionHint
                     )
                 }
                     val sampleMs = SystemClock.elapsedRealtime() - sampleStartMs
@@ -5753,12 +6236,15 @@ class RawCameraController(
                     }
                     if (sample != null) {
                         cameraHandler.post {
-                            if (generation == lifecycleGeneration && running && !destroyed) {
+                            // Metering may complete after a very short burst.
+                            // The old scene no longer describes the live preview.
+                            if (isCurrent(generation) && !captureInProgress.get() &&
+                                sampleShot == captureSequence.get()) {
                                 if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
                                     Log.d(LOG_TAG, "Metering timestamp=$sampleTimestamp resultFrame=${result.frameNumber} " +
                                         "ISO=$baselineIso exposureNs=$baselineShutter latestISO=$lastIso latestExposureNs=$lastExposureNanos")
                                 }
-                                if (programDue) updateProgramFromSample(sample, baselineIso, baselineShutter, frameResult)
+                                if (programDue) updateProgramFromSample(sample, baselineIso, baselineShutter, frameResult, now)
                                 if (ettrDue) updateEttrFromSample(sample, baselineIso, baselineShutter, frameResult)
                             }
                         }
@@ -5793,10 +6279,21 @@ class RawCameraController(
      * Runs on the camera thread; callers must sample off-thread (see
      * [dispatchMeteringSample]) and post the result here.
      */
-    private fun updateProgramFromSample(sample: EttrRawSample, baselineIso: Int, baselineShutter: Long, frameResult: CaptureResult) {
-        if (exposureHoldRequested || !programCustomActive() || ettrCaptureActive()) return
+    private fun updateProgramFromSample(sample: EttrRawSample, baselineIso: Int, baselineShutter: Long, frameResult: CaptureResult, measuredMs: Long) {
+        if (!programCustomActive() || ettrCaptureActive()) return
         val c = characteristics ?: return
         val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+        // Meter actual held frames too. A lock freezes AE but the scene can still change.
+        if (captureExposureMode == CaptureExposureMode.PROGRAM && mfsrSettings.isOn(MfsrEngine.LKR)) {
+            val pairs = frameResult.get(CaptureResult.SENSOR_NOISE_PROFILE)
+            val noise = pairs?.let { p -> DoubleArray(p.size * 2) { i ->
+                if (i % 2 == 0) p[i/2].first else p[i/2].second
+            } }
+            luxMeter = LuxAutoHighlight.meter(sample.frameBins ?: sample.bins, lifecycleGeneration,
+                selectedCameraId, measuredMs, baselineIso, baselineShutter,
+                LuxAutoHighlight.noise(baselineIso, isoRange.lower, noise), sample.brightArea, luxMeter, sample.motionGrid)
+        }
+        if (exposureHoldRequested) return
         val shutterRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return
         // AE runs OFF here, so the HAL never sees CONTROL_AE_EXPOSURE_COMPENSATION: the
         // user's EV trims this loop's target on top of the profile's own bias.
@@ -6277,6 +6774,43 @@ class RawCameraController(
     }
 
     /** Full stop/open cycle so edited SESSION keys load before session creation. */
+    internal fun canRecoverPreview(): Boolean =
+        previewRecoveryAllowed && running && !destroyed && !ispDisplayShown &&
+            !captureInProgress.get() && !hexadecaBusy.get() && !MergeGpuQuiet.active &&
+            !MergeGpuQuiet.light && viewfinder.isAvailable
+
+    /** Broader safety net than the RAW request retry logic: also covers a device
+     * that never calls onOpened/onClosed or a session that never configures. */
+    internal fun recoverBlackViewfinder(manual: Boolean) {
+        val generation = lifecycleGeneration
+        cameraHandler.post {
+            if (!isCurrent(generation) || !canRecoverPreview() || cameraCaptureSequenceActive ||
+                photoControlsBeforeVideo != null || rawStillOnlySession && session != null ||
+                (!manual && manualPreviewRetryOnly) || activeVf()?.snapshot()?.starved != true) return@post
+            if (!manual && (hasRecentRawPreviewImage() || rawPreviewStaleAfterMs() > 7000L)) return@post
+            val expired = SystemClock.elapsedRealtime() - deviceWaitSince >= 6500L
+            val waiting = pendingDeviceOpen != null || deferredDeviceOpen != null
+            if (waiting && !expired && !manual) return@post
+            Log.w(LOG_TAG, "Reopen starved viewfinder manual=$manual wait=$waiting " +
+                "session=${session != null} raw=$rawStreamImages results=$rawStreamResults plan=$lastSessionPlanLabel")
+            manualPreviewRetryOnly = false
+            // Only expire stale bookkeeping from an *earlier* open/close.
+            // stop() below invalidates its generation before callbacks can run.
+            // Late onOpened is still closed by the existing generation guard.
+            if (waiting) {
+                pendingDeviceOpen = null
+                deferredDeviceOpen = null
+                synchronized(cameraStateLock) { closingDevices.clear() }
+            }
+            if (manual) {
+                ladder.reset()
+                deviceFaultRecovery.reset()
+            }
+            onState("RESTARTING PREVIEW")
+            restartCameraForConfigurationChange()
+        }
+    }
+
     fun reopenCamera() {
         if (!isOnCameraThread()) {
             cameraHandler.post { reopenCamera() }
@@ -6448,6 +6982,7 @@ class RawCameraController(
         }
         val changedReadout=previous!=LapisRootProfile.mode(context) || previousVirtual!=virtualId
         if(cameraId==selectedCameraId && (camera!=null||opening) && !changedReadout)return
+        onLensHandoff?.invoke()
         deviceFaultRecovery.reset()
         selectedCameraId = cameraId
         afRegion = null; aeRegion = null
@@ -6540,7 +7075,16 @@ class RawCameraController(
 
     fun nightTripodDetected(): Boolean = nightTripod.isTripod(SystemClock.elapsedRealtimeNanos())
 
-    /** Gyro rate for the night "hold still" level indicator (rad/s). */
+    /** Null outside a long, actively exposing telephoto burst. */
+    internal fun teleShakeRisk(): Boolean? {
+        val baseNs = shakeBurst.exposure(captureSequence.get()) ?: return null
+        val raw = rawViewfinder ?: return null
+        if (!raw.steadyEnabled || !raw.steadyRearLens || !LuxSteadyPreview.tele(raw.steadyEquivalent) ||
+            raw.displayedWindow == LuxWindow.FULL || ispDisplayShown || !motionTracker.isRunning()) return null
+        return LuxSteadyPreview.shakeRisk(raw.steadyEquivalent, baseNs,
+            motionTracker.shakeSpeed(SystemClock.elapsedRealtimeNanos()))
+    }
+
     fun currentShakeRadPerSec(): Float = motionTracker.currentMotion()
 
     private fun nightFocalScale(): Double {
@@ -6743,6 +7287,45 @@ class RawCameraController(
         updateRepeatingRequest(preserveRawZslBuffer = true, light = light)
     }
 
+    private fun rawStreamPlan(allowRawZsl: Boolean): RawStreamPlan {
+        // Queued DNG/JPEG saves must not stop the live RAW streams: their buffers
+        // are pre-allocated and bounded, and a 6-frame JPEG burst would otherwise
+        // leave the viewfinder without RAW (stale scope graph) for the
+        // whole development queue. Only an active forward capture stops them.
+        // A transient ZSL cooldown parks the ring exactly like the latched
+        // fallback while it runs (see [RawStreamPlan] for each stream's rule).
+        return RawStreamPlan.plan(
+            RawStreamPlan.Inputs(
+                allowRawZsl = allowRawZsl,
+                zslRestartFitsReader = zslRestartFitsReader(),
+                zslRequested = rawZslRequested && !xiaomiFullResRawActive && !extendedStillExposure(),
+                zslBlocked = isRawZslBlocked(),
+                zslCapacity = rawZslCapacity,
+                readerPresent = rawReader != null,
+                rawRetryReady = SystemClock.elapsedRealtime() >= rawPreviewRetryUntilMs,
+                captureInProgress = captureInProgress.get(),
+                stillExecuting = cameraCaptureSequenceActive || activeFramesRemaining.get() > 0,
+                histogramEnabled = scopes.histogramEnabled || rawExposureAssist.settings.enabled || scopes.peakingActive(),
+                histogramDisabledForSession = rawHistogramDisabledForSession,
+                ettrEnabled = ettr.settings.enabled,
+                ettrModeAvailable = ettrModeAvailable(),
+                manualIsoOrShutter = selectedIso != null || selectedExposureNanos != null,
+                exposureModeManual = captureExposureMode == CaptureExposureMode.MANUAL,
+                programCustomActive = programCustomActive(),
+                hasRawViewfinder = rawViewfinder != null || bguViewfinder != null,
+                rawStillOnly = rawStillOnlySession,
+            )
+        )
+    }
+
+    /** These consumers share the existing RAW target. Only a change of target
+     * needs a new Camera2 request. No buffer drain or epoch change on reattach. */
+    private fun setMeteringConsumers(plan: RawStreamPlan) {
+        rawHistogramStreaming = plan.histogram
+        ettrStreaming = plan.ettr
+        programStreaming = plan.program
+    }
+
     private fun updateRepeatingRequest(
         allowRawZsl: Boolean = true,
         preserveRawZslBuffer: Boolean = false,
@@ -6766,38 +7349,9 @@ class RawCameraController(
         val surface = previewSurface
         val reader = rawReader
         val generation = lifecycleGeneration
-        // Queued DNG/JPEG saves must not stop the live RAW streams: their buffers
-        // are pre-allocated and bounded, and a 6-frame JPEG burst would otherwise
-        // leave the viewfinder without RAW (stale scope graph) for the
-        // whole development queue. Only an active forward capture stops them.
-        // A transient ZSL cooldown parks the ring exactly like the latched
-        // fallback while it runs (see [RawStreamPlan] for each stream's rule).
-        val plan = RawStreamPlan.plan(
-            RawStreamPlan.Inputs(
-                allowRawZsl = allowRawZsl,
-                zslRestartFitsReader = zslRestartFitsReader(),
-                zslRequested = rawZslRequested && !xiaomiFullResRawActive && !extendedStillExposure(),
-                zslBlocked = isRawZslBlocked(),
-                zslCapacity = rawZslCapacity,
-                readerPresent = reader != null,
-                rawRetryReady = SystemClock.elapsedRealtime() >= rawPreviewRetryUntilMs,
-                captureInProgress = captureInProgress.get(),
-                stillExecuting = cameraCaptureSequenceActive || activeFramesRemaining.get() > 0,
-                histogramEnabled = scopes.histogramEnabled || rawExposureAssist.settings.enabled || scopes.peakingActive(),
-                histogramDisabledForSession = rawHistogramDisabledForSession,
-                ettrEnabled = ettr.settings.enabled,
-                ettrModeAvailable = ettrModeAvailable(),
-                manualIsoOrShutter = selectedIso != null || selectedExposureNanos != null,
-                exposureModeManual = captureExposureMode == CaptureExposureMode.MANUAL,
-                programCustomActive = programCustomActive(),
-                hasRawViewfinder = rawViewfinder != null || bguViewfinder != null,
-                rawStillOnly = rawStillOnlySession,
-            )
-        )
+        val plan = rawStreamPlan(allowRawZsl)
         val useRawZsl = plan.zsl
         val useRawHistogram = plan.histogram
-        val useRawEttr = plan.ettr
-        val useRawProgram = plan.program
         val useRawViewfinder = plan.viewfinder
         val useRawStream = plan.anyRaw
         try {
@@ -6907,7 +7461,7 @@ class RawCameraController(
                 } else null
             }.build()
             // Keep motion telemetry available throughout preview for burst metadata.
-            motionTracker.start(cameraHandler)
+            motionTracker.start(cameraHandler, usePrecisionGyro())
             val rawSurface = reader?.surface?.takeIf { useRawStream }
             val callback = previewCaptureCallback(generation, rawSurface, requestEpoch)
             if (useRawStream) {
@@ -6946,9 +7500,7 @@ class RawCameraController(
             val wasZslStreaming = rawZslStreaming
             rawViewfinderStreaming = useRawViewfinder
             rawZslStreaming = useRawZsl
-            rawHistogramStreaming = useRawHistogram
-            ettrStreaming = useRawEttr
-            programStreaming = useRawProgram
+            setMeteringConsumers(plan)
             if (useRawZsl != wasZslStreaming) {
                 Log.i(
                     LOG_TAG,
@@ -7040,6 +7592,14 @@ class RawCameraController(
                 }
                 val physical = pinnedSensorResult(result)
                 fun <T> sensor(key: CaptureResult.Key<T>): T? = physical?.get(key) ?: result.get(key)
+                // Respect variable optics and never combine a logical camera's
+                // focal length with a separately bound physical sensor's width.
+                rawViewfinder?.takeIf { it.steadyEnabled && it.steadyRearLens }?.let { vf ->
+                    val optics = physical ?: result.takeIf { activePhysicalCameraId == null }
+                    val focal = optics?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                    val eq = LuxSteadyPreview.equivalent(focal, steadyWidthMm)
+                    if (eq > 0f) vf.steadyEquivalent = eq
+                }
                 if (pinnedPhysicalRoute && latestPreviewResult == null) {
                     Log.i(LOG_TAG, "Pinned physical 3A: sensor=$activePhysicalCameraId " +
                         "logicalActive=${result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} " +
@@ -8071,8 +8631,31 @@ class RawCameraController(
         onRawVfDebug(formatRawVfDebug(vf.snapshot()))
     }
 
-    internal fun formatRawVfDebug(stats: RawVfStats): String = ControllerDebugText.rawVfDebug(
-        stats, vfOverlayEffectBits(stats.jpeg, jpegOutputSettings, denoiseSettings.rawDenoise.active))
+    internal fun formatRawVfDebug(stats: RawVfStats): String {
+        val info = ControllerDebugText.rawVfDebug(
+            stats, vfOverlayEffectBits(stats.jpeg, jpegOutputSettings, denoiseSettings.rawDenoise.active))
+        val result = latestPreviewResult ?: return info
+        if (stats.starved || !stats.glActive) return info
+        // Inspect the actual request *after* per-lens overrides. A logical
+        // request does not expose a separate physical override here.
+        val status = runCatching {
+            val requested = result.request.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)
+            val physical = pinnedSensorResult(result)
+            val actual = (physical ?: result).get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+            val req = if (physicalOisRoute) "logical" else "req"
+            val hal = if (physical != null) "physical" else "HAL"
+            "ID $selectedCameraId · OIS $req ${Camera2Names.oisModeName(requested)} · $hal ${Camera2Names.oisModeName(actual)}"
+        }.getOrNull() ?: return info
+        val raw = rawViewfinder
+        val steady = when {
+            raw == null || !raw.steadyEnabled || !raw.steadyRearLens -> ""
+            activeVf() === raw && raw.displayedWindow != LuxWindow.FULL ->
+                String.format(java.util.Locale.US, "\nSteady · ON · %.0f%% · %.1f ms",
+                    (raw.displayedWindow.scale - 1f) * 100f, raw.steadyCostUs / 1000.0)
+            else -> "\nSteady · inactive"
+        }
+        return "$info\n$status$steady"
+    }
 
     /** One line per session so logcat shows the idle AF contract for diagnosis. */
     private fun logAfCapabilities() {
@@ -8140,25 +8723,38 @@ class RawCameraController(
             timestamp: Long, frameNumber: Long) {
             if (!isCurrent(generation) || captureId != captureSequence.get()) return
             val tag = request.tag as? CaptureTag ?: return
-            if (!activeMfsrSettings.lkrHdr.grouped || !activeMfsrSettings.isOn(MfsrEngine.LKR)) return
+            if (shakeBurst.started(captureId)) onLuxShakeCapture?.invoke(true)
+            currentWindow()?.let {
+                it.started(tag.frameNumber)
+                submitLuxGroup(it)
+                if (luxWindow == null) return
+            }
+            if ((!activeMfsrSettings.lkrHdr.grouped && luxWindow == null) ||
+                !activeMfsrSettings.isOn(MfsrEngine.LKR)) return
             val step = if (x9uRingBase != null) activeHdrFrameEvF?.getOrNull(tag.frameNumber - 1) ?: 0f else tag.mergeEv
-            if (step < 0f || (step > 0f && tag.frameNumber > 1)) {
+            if (step != 0f && (luxWindow != null || step < 0f || tag.frameNumber > 1)) {
                 if (skipRawPreview.size >= 64) skipRawPreview.remove(skipRawPreview.first())
                 skipRawPreview.add(timestamp)
             }
-            if (activePhotoMerge && tag.frameCount > 1) onState("LK-R • " + tag.frameNumber + "/" + tag.frameCount)
+            if (activePhotoMerge && tag.frameCount > 1) {
+                onState(if (luxWindow?.interrupted == true) "NEXT SHOT QUEUED"
+                    else "LK-R • " + tag.frameNumber + "/" + tag.frameCount)
+            }
         }
 
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (!isCurrent(generation) || captureId != captureSequence.get()) return
             val tag = request.tag as? CaptureTag
+            if (tag != null && tag.frameNumber == tag.frameCount) endShakeBurst()
             if (lostRawBufferFrames.remove(result.frameNumber)) {
                 // C4: the RAW image for this result will never arrive.
                 onForwardFrameLost(result.frameNumber, "RAW buffer lost")
                 return
             }
             val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: run {
-                if (activeFramesRemaining.decrementAndGet() <= 0) {
+                if (luxWindow != null) {
+                    onForwardFrameLost(result.frameNumber,"sensor timestamp missing")
+                } else if (activeFramesRemaining.decrementAndGet() <= 0) {
                     finishCapture("CAPTURE ERROR: sensor timestamp missing")
                     resumeRawZslIfIdle()
                 }
@@ -8184,16 +8780,18 @@ class RawCameraController(
             frameNumber: Long
         ) {
             if (!isCurrent(generation) || captureId != captureSequence.get()) return
-            cameraCaptureSequenceActive = false
+            cameraCaptureSequenceActive = luxWindow?.completeSequence(sequenceId) ?: false
         }
 
         override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
             if (!isCurrent(generation) || captureId != captureSequence.get()) return
+            val failed = request.tag as? CaptureTag
+            if (failed != null && failed.frameNumber == failed.frameCount) endShakeBurst()
             Log.e(
                 LOG_TAG,
                 "RAW capture failed id=$captureId reason=${failure.reason} frame=${failure.frameNumber}"
             )
-            cameraCaptureSequenceActive = false
+            cameraCaptureSequenceActive = luxWindow?.sequenceActive == true
             // C3: only this frame is lost; an image it may still push
             // (wasImageCaptured) has no result and expires unpaired.
             onForwardFrameLost(failure.frameNumber, "reason ${failure.reason}")
@@ -8276,7 +8874,8 @@ class RawCameraController(
             RawImageOwnership.release(image)
             return false
         }
-        buffer.add(image, result, motionRadiansPerSecond, timestampNanos, approximate)
+        buffer.add(image, result, motionRadiansPerSecond, timestampNanos, approximate,
+            if (approximate) null else gyroForShot(timestampNanos,result))
         zslHealth.onRingAdmission()
         publishRawZslBufferState()
         return true
@@ -8341,6 +8940,19 @@ class RawCameraController(
 
     private fun publishDevelopedJxlScope(developed: DevelopedJxl) = scopes.publishDevelopedJxlScope(developed)
 
+    private fun gyroForShot(timestamp: Long, result: TotalCaptureResult): Float? {
+        if (!rawZslRealtimeTimestamps || !motionTracker.isRunning() ||
+            !rawStreamPreferences.getBoolean(LuxGyro.KEY,false)) return null
+        val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return null
+        if (exposure !in 5_000_000L..1_000_000_000L ||
+            result.get(CaptureResult.SENSOR_TIMESTAMP) != timestamp) return null
+        val skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+        if (skew !in 0L..1_000_000_000L) return null
+        val midRow = timestamp + skew/2
+        val window = motionTracker.gyroWindowForFrame(midRow-10_000_000L,exposure+20_000_000L,0L,true)
+        return LuxGyro.travel(window,midRow,exposure)
+    }
+
     /** Completed forward pair: routes to save, top-up, bracket or dual-RAW. */
     private fun onForwardPair(timestamp: Long, image: Image, result: TotalCaptureResult) {
         val remaining = activeFramesRemaining.decrementAndGet()
@@ -8357,11 +8969,12 @@ class RawCameraController(
             image, result, timestamp,
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
-            motionTracker.currentMotion()
+            motionTracker.currentMotion(), gyroTravel = gyroForShot(timestamp,result)
         )
         else if (topupActive) accumulateTopupFrame(image, result)
         else if (activeHdrBracket) pendingHdrFrames += PendingHdrFrame(image, result)
         else saveRawFrame(image, result, null)
+        if (resolveLuxRequest(true,(result.request.tag as? CaptureTag)?.mergeEv == 0f)) return
         // Serialized still chain (fallback when pipelined bursts failed on this
         // device, see stillBurstPipelined): each pair completion submits the next
         // prebuilt still, one frame in flight. A pipelined burst leaves the queue
@@ -8401,6 +9014,7 @@ class RawCameraController(
 
     /** Transfer arrived frames once; fewer than two is a failed merge. */
     private fun finishPhotoMerge() {
+        endShakeBurst()
         // Sort by request, not callback order. A lost frame never moves a short
         // or long exposure into the normal-frame sharpness/reference selection.
         val (selected, receivedTail) = X9uBurst.arrange(pendingPhotoMergeFrames,
@@ -8434,9 +9048,12 @@ class RawCameraController(
             }, "BurstCrawForward").start()
             return
         }
+        val window = luxWindow
         if (selected.size < 2 || receivedTail == selected.size) {
             selected.forEach { RawImageOwnership.release(it.image) }
+            val repeat = nextPress
             finishCapture("MERGE FAILED: insufficient RAW frames or no base frame")
+            if (repeat != null) scheduleNextBurst(repeat,captureSequence.get())
             return
         }
         Log.i(LOG_TAG, "PHOTO_MERGE mode=$activeCaptureExposureMode frames=${selected.size} " +
@@ -8444,9 +9061,17 @@ class RawCameraController(
             "exposureNs=${selected.first().exposureNanos} " +
             "pairs=${selected.joinToString { "${it.result.get(CaptureResult.SENSOR_SENSITIVITY)}:${it.exposureNanos}" }}")
         onState("${if (activeMfsrSettings.enabled) activeMfsrSettings.label else "HDR+"} ×${selected.size} • PREPARING")
+        val repeat = nextPress
+        window?.let {
+            onLuxBurstEnd?.invoke(selected.size,window.planned)
+            if (selected.size < window.planned) {
+                if (LuxLensMeasurements.enabled(LkrTuning.prefs(context))) activeLuxMeterNote = (activeLuxMeterNote ?: "") + " captured=${selected.size}/${window.planned}"
+            }
+        }
         if (activeMfsrSettings.enabled) saveMfsrMerge(selected, hdrTail = receivedTail) else saveHdrPlusMerge(selected)
-        finishCapture()
+        finishCapture(completedWindow = window != null)
         publishRawZslStatus()
+        if (repeat != null) scheduleNextBurst(repeat,captureSequence.get())
     }
 
     /**
@@ -8463,6 +9088,7 @@ class RawCameraController(
         if (activeBurstPipelined) refusePipelinedBursts("frame $frameNumber lost ($reason)")
         val remaining = activeFramesRemaining.decrementAndGet()
         Log.w(LOG_TAG, "Forward frame $frameNumber lost ($reason); remaining=$remaining")
+        if (resolveLuxRequest(false)) return
         if (remaining > 0) {
             if (!activeDualRaw && streamCapture == null) submitNextStill()
             return
@@ -9001,7 +9627,15 @@ class RawCameraController(
         activeHdrFrameEvF = null
     }
 
-    private fun finishCapture(message: String? = null) {
+    private fun finishCapture(message: String? = null, completedWindow: Boolean = false) {
+        endShakeBurst()
+        if (luxWindow != null && !completedWindow) onLuxBurstProgress?.invoke(0,0)
+        if (!completedWindow) interruptibleId = -1
+        luxWindow = null
+        windowRequests = emptyList()
+        nextPress = null
+        burstSpace?.done()
+        burstSpace = null
         val token = x9uShot.getAndSet(0L)
         if (token != 0L) LkrBridge.nativeEndShot(token)
         val restoreDcgPreview = activeDcgDualRaw
@@ -9035,18 +9669,34 @@ class RawCameraController(
         }
         activeFramesRemaining.set(0)
         cameraCaptureSequenceActive = false
-        captureSequence.incrementAndGet()
+        val after = captureSequence.incrementAndGet()
+        if (completedWindow) {
+            handoffAfter = after
+            interruptibleId = -1
+        }
         closeAllPendingPairs()
         lostForwardFrames.clear()
         lostRawBufferFrames.clear()
         activeBurstPipelined = false
         captureInProgress.getAndSet(false)
+        // Let the first matched preview frame through the cadence gate.
+        // Keep the live exposure, user locks and EV trim intact.
+        program.lastUpdateMs = Long.MIN_VALUE
+        ettr.lastUpdateMs = Long.MIN_VALUE
         val restoreLongPreview = shortPreviewDuringStill
         shortPreviewDuringStill = false
         if ((restoreDcgPreview || restoreLongPreview) && running && session != null) updateRepeatingRequest()
         endFullSizePhoto()
         resumeRawZslIfIdle()
         refreshCaptureAvailability()
+        if (completedWindow && handoffAfter == after) {
+            cameraHandler.postDelayed({
+                if (handoffAfter == after && after == captureSequence.get()) {
+                    handoffAfter = -1
+                    refreshCaptureAvailability()
+                }
+            },2_000L)
+        }
         if (message != null) onState(message)
     }
 
@@ -9055,6 +9705,18 @@ class RawCameraController(
         requiredSaveSlots: Int = 1,
         outputFormat: CaptureFormat = captureFormat
     ): Boolean {
+        // A queued LK-R burst has one finished photo. The sources awaiting
+        // staging stay bounded by actual reader slots and short-term RAM.
+        if (requiredSaveSlots == 1 && !photoBinning && mfsrSettings.isOn(MfsrEngine.LKR)) {
+            val n = zslSelectedFrameCount(outputFormat)
+            val reader = rawReader
+            if (reader != null && x9uQueueEnabled(mfsrSettings,n)) {
+                if (!photoMergeFitsReader(n)) return false
+                val held = pendingFrameSaveCount.get()
+                return held == 0 || CaptureQueueCapacity.canOverlap(held,n,reader.width.toLong()*reader.height,
+                    MergeMemoryBudget.systemHeadroomBytes(context))
+            }
+        }
         val limit = if (outputFormat.includesJpeg) {
             MAX_IN_FLIGHT_JPEG_SAVES
         } else {
@@ -9084,6 +9746,15 @@ class RawCameraController(
             !hasMergeCapacity(captureFormat)
         val ready = running && !destroyed && session != null && !rawPreviewUnavailable &&
             !captureInProgress.get() && hasCapacity && !merging
+        if (handoffAfter >= 0 && (ready || !running || destroyed || session == null || rawPreviewUnavailable ||
+                captureInProgress.get() || captureSequence.get() != handoffAfter || pendingFrameSaveCount.get() <= 0 ||
+                activeCaptureExposureMode != captureExposureMode || activeCaptureFormat != captureFormat ||
+                !mfsrSettings.isOn(MfsrEngine.LKR) || rawZslRequested || fullSizeStills ||
+                mergeQueueLimit(zslSelectedFrameCount(captureFormat),captureFormat) <= pendingMergeCount.get())) {
+            handoffAfter = -1
+        }
+        // Snapshot the ability to reserve the next shot here. The staging
+        // callback can already have made the next shot ready when the UI runs.
         onCaptureEnabled(ready)
         return ready
     }
@@ -9122,7 +9793,21 @@ class RawCameraController(
             )
             return
         }
-        if (rawViewfinderStreaming || rawZslStreaming || rawHistogramStreaming || ettrStreaming || programStreaming) return
+        if (rawZslStreaming) return
+        if (rawViewfinderStreaming) {
+            // A forward burst keeps RAW preview attached while pausing the
+            // meters. Reconnect them as soon as the shutter is idle, even if
+            // the previous shots are still being staged or merged.
+            val plan = rawStreamPlan(allowRawZsl = false)
+            if (plan.viewfinder) {
+                if ((plan.program && !programStreaming) || (plan.ettr && !ettrStreaming)) {
+                    Log.i(LOG_TAG, "RAW metering resumed on live preview (program=${plan.program} ettr=${plan.ettr})")
+                }
+                setMeteringConsumers(plan)
+            }
+            return
+        }
+        if (rawHistogramStreaming || ettrStreaming || programStreaming) return
         // If the ring cannot fit, the viewfinder remains a sample-and-release stream.
         val wantHistogram = (scopes.histogramEnabled || rawExposureAssist.settings.enabled || scopes.peakingActive()) &&
             !rawHistogramDisabledForSession
@@ -9429,7 +10114,10 @@ class RawCameraController(
         ettrStreaming = false
         rawZslRequestEpoch++
         cancelRawZslWatchdog()
-        motionTracker.stop()
+        // Keep synchronized samples across the preview -> forward transition.
+        if (usePrecisionGyro())
+            motionTracker.start(cameraHandler, true)
+        else motionTracker.stop()
         // No ring clear: pre-forward history stays eligible (age-gated) so
         // the next ZSL press reuses it. In-flight pairing self-cleans via
         // the epoch bump (mismatched pairs release, stale timeouts no-op
@@ -9514,6 +10202,7 @@ class RawCameraController(
     }
 
     fun stop() {
+        handoffAfter = -1
         scopes.stopPeaking()
         rawExposureAssist.clear()
         rawViewfinder?.invalidateSession()

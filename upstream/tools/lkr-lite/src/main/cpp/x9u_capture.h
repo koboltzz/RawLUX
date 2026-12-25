@@ -7,8 +7,20 @@
 #include <mutex>
 #include <cstdint>
 namespace x9u {
-// RawLUX counts only committed tiles, regardless of worker completion order.
+// RawLUX R3.2. Only committed tiles count, regardless of worker completion order.
 inline std::atomic<int>& progress() { static std::atomic<int> p{0}; return p; }
+// The caller binds a photo ticket only for its synchronous JNI merge.
+// Capture the value before dispatching workers. Zero belongs to unrelated work.
+inline int64_t& queueTicket() { static thread_local int64_t value=0; return value; }
+inline std::atomic<int64_t>& discardLimit() { static std::atomic<int64_t> v{0}; return v; }
+inline void discardThrough(int64_t id) {
+  auto& v=discardLimit();
+  int64_t old=v.load();
+  while (id>old && !v.compare_exchange_weak(old,id)) {}
+}
+inline bool discarded(int64_t ticket) {
+  return ticket>0 && ticket<=discardLimit().load(std::memory_order_acquire);
+}
 class CaptureGate final {
   using Clock = std::chrono::steady_clock;
   std::mutex guard_;

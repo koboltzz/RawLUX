@@ -20,11 +20,37 @@ class LuxBurstTest {
                 assertEquals(n,count)
                 assertEquals(1,ZslPolicy.availabilitySlotCountFor(HdrPlusSettings(),requested,format,settings))
             }
-            assertTrue(LuxBurstInfo.label(requested,settings,p,true,false).contains("P · $n frames"))
+            assertTrue(LuxBurstInfo.label(requested,settings,p,true,false).contains("Program Mode · $n frames"))
             val s = CaptureExposureMode.SHUTTER_PRIORITY
-            assertTrue(LuxBurstInfo.label(requested,settings,s,true,false).contains("S · " + minOf(3,n) + " frames"))
-            assertTrue(LuxBurstInfo.label(requested,settings,s,false,false).contains("S · $n frames"))
+            assertTrue(LuxBurstInfo.label(requested,settings,s,true,false).contains("Shutter Mode · " + minOf(3,n) + " frames"))
+            assertTrue(LuxBurstInfo.label(requested,settings,s,false,false).contains("Shutter Mode · $n frames"))
         }
+    }
+
+    @Test fun burstSummaryDescribesOnePhotoWithoutPredictingQueueDepth() {
+        assertEquals("Selected · 1 frame", LuxBurstInfo.selected(1))
+        assertEquals("Selected · 34 frames", LuxBurstInfo.selected(34))
+        for (requested in 1..59) for (high in listOf(false, true)) {
+            val settings = full.copy(lkrFullRes = high)
+            for (mode in CaptureExposureMode.entries) for (auto in listOf(true, false)) {
+                val plan = LuxBurstInfo.label(requested, settings, mode, false, false, auto)
+                assertTrue(plan.contains(" Mode · ${settings.activeFrameCount(requested)} frames"))
+                assertEquals(2, plan.lines().size)
+                assertFalse(plan.contains("queue", ignoreCase = true))
+                assertFalse(plan.contains("One photo at a time"))
+                assertEquals(auto && mode == p, plan.contains("Auto Highlight"))
+            }
+        }
+        assertEquals("LK-R in Program Mode · 2 frames\nAuto Highlight · 2× 0 EV",
+            LuxBurstInfo.label(1, full, p, false, false, true))
+        assertEquals("LK-R in Program Mode · 30 frames\nAuto Highlight · 30× 0 EV or 1 short exposure + 29× 0 EV, depending on light and noise",
+            LuxBurstInfo.label(34, full, p, false, false, true))
+        assertTrue(LuxBurstInfo.label(34, full.copy(lkrFullRes = false), p, false, false, true)
+            .contains("34 frames"))
+        assertTrue(LuxBurstInfo.label(6, full.copy(keepSourceBurst = true), p, false, false, true)
+            .contains("Saving source frames"))
+        assertFalse(LuxBurstInfo.label(6, full, p, false, true, true).contains("Auto Highlight"))
+        assertEquals("", LuxBurstInfo.label(6, full.copy(enabled = false), p, false, false, true))
     }
 
     @Test fun everyFixedBracketMatchesActualRequestsAndTheUi() {
@@ -49,19 +75,17 @@ class LuxBurstTest {
         }
     }
 
-    @Test fun everyFrameBudgetMatchesAdmissionAndRejection() {
+    @Test fun everyFrameBudgetUsesRealBytes() {
+        val space = LuxSpace()
         for (n in 2..59) {
-            val jobs=LuxBurstInfo.maxShots(n)
-            assertEquals(minOf(8,maxOf(1,48/n)),jobs)
-            for(i in 0..jobs) {
-                val ok = Lucid.canQueue(i*n,n) &&
-                    CaptureQueueCapacity.acceptsMerge(i,0,n,80,5,X9uPolicy.MAX_PHOTOS)
-                assertEquals(i<jobs,ok)
-            }
+            val cost=LuxSpace.estimate(4080L*3064,n,if (n<=30) 2 else 1,CaptureFormat.JPEG,true)
+            val actual=cost.input+cost.output+X9uPolicy.RESERVE
+            assertTrue(space.fits(actual,cost,null))
+            assertFalse(space.fits(actual-1,cost,null))
+            val held = List(80) { space.reserve(cost,false).also { it.staged() } }
+            assertTrue(space.fits(64L*1024*1024*1024,cost,null))
+            held.forEach { it.done() }
         }
-        for (first in 2..59) for (next in 2..59)
-            assertEquals(first+next<=48,Lucid.canQueue(first,next))
-        assertEquals(listOf(8,5,4,2,1),listOf(3,9,11,17,27).map { LuxBurstInfo.maxShots(it) })
     }
 
     @Test fun mixedQueuesWeightFramesIncludingRemainders() {

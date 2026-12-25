@@ -195,7 +195,9 @@ class EttrRawSample(
      */
     val frameBins: Array<IntArray>? = null,
     /** Magic Lantern quad projections for ETTR (null on PROGRAM-only samples). */
-    val quads: EttrQuadStats? = null
+    val quads: EttrQuadStats? = null,
+    val brightArea: EttrBrightArea? = null,
+    val motionGrid: FloatArray? = null
 )
 
 /**
@@ -225,12 +227,13 @@ object RawEttrSampler {
 
     fun sample(
         image: Image, characteristics: CameraCharacteristics, result: CaptureResult? = null,
-        overrides: DngMetadataOverrides = DngMetadataOverrides()
+        overrides: DngMetadataOverrides = DngMetadataOverrides(),
+        motionHint:Boolean = false
     ): EttrRawSample? {
-        val s = sampleGrid(image, characteristics, TARGET_BLOCKS * 4, fullFrame(image.width, image.height), result, overrides)
+        val s = sampleGrid(image, characteristics, TARGET_BLOCKS * 4, fullFrame(image.width, image.height), result, overrides, motionHint)
             ?: return null
         return EttrRawSample(s.levels, s.bins, s.saturated, s.totals, s.centerWeightedGreen,
-            s.spotGreen, s.guardHottest, s.frameBins, sampleQuads(image, characteristics, TARGET_QUADS, result, overrides))
+            s.spotGreen, s.guardHottest, s.frameBins, sampleQuads(image, characteristics, TARGET_QUADS, result, overrides), s.brightArea, s.motionGrid)
     }
 
     /**
@@ -327,17 +330,18 @@ object RawEttrSampler {
         characteristics: CameraCharacteristics,
         metering: ProgramMetering,
         result: CaptureResult? = null,
-        overrides: DngMetadataOverrides = DngMetadataOverrides()
+        overrides: DngMetadataOverrides = DngMetadataOverrides(),
+        motionHint:Boolean = false
     ): EttrRawSample? {
         val region = meteringScanRegion(image.width, image.height, metering)
-        val sample = sampleGrid(image, characteristics, TARGET_BLOCKS_PROGRAM * 4, region, result, overrides)
+        val sample = sampleGrid(image, characteristics, TARGET_BLOCKS_PROGRAM * 4, region, result, overrides, motionHint)
             ?: return null
         if (metering == ProgramMetering.AVERAGE || metering == ProgramMetering.HIGHLIGHT_WEIGHTED) return sample
-        val frame = sampleGrid(image, characteristics, GUARD_PIXELS, fullFrame(image.width, image.height), result, overrides)
+        val frame = sampleGrid(image, characteristics, GUARD_PIXELS, fullFrame(image.width, image.height), result, overrides, motionHint)
         return EttrRawSample(
             sample.levels, sample.bins, sample.saturated, sample.totals,
             sample.centerWeightedGreen, sample.spotGreen,
-            frame?.levels?.hottest ?: Float.NaN, frame?.bins
+            frame?.levels?.hottest ?: Float.NaN, frame?.bins, brightArea = frame?.brightArea, motionGrid = frame?.motionGrid
         )
     }
 
@@ -375,7 +379,8 @@ object RawEttrSampler {
         targetPixels: Int,
         region: IntArray,
         result: CaptureResult?,
-        overrides: DngMetadataOverrides
+        overrides: DngMetadataOverrides,
+        motionHint:Boolean = false
     ): EttrRawSample? {
         val plane = image.planes.singleOrNull() ?: return null
         if (image.width < 2 || image.height < 2) return null
@@ -425,6 +430,9 @@ object RawEttrSampler {
         val regionWidth = regionRight - regionLeft
         val regionHeight = regionBottom - regionTop
         val step = meterCfaGridStep(regionWidth.toLong() * regionHeight, targetPixels)
+        // Observe the existing green grid, never request an extra readback.
+        val near = if (regionWidth == width && regionHeight == height) LuxBrightRuns() else null
+        val scene = if (motionHint && near!=null) LuxSubject.Grid(width,height) else null
         val colCount = (regionWidth + step - 1) / step
         val colZone = DoubleArray(colCount) { i ->
             zoneCoord((regionLeft + i * step).coerceAtMost(width - 1), width)
@@ -470,6 +478,8 @@ object RawEttrSampler {
                     bins[channel][(normalized * (BIN_COUNT - 1)).toInt()]++
                     totals[channel]++
                     if (channel == 1 || channel == 2) {
+                        if (normalized >= .90f) near?.add(x, y, step)
+                        scene?.add(x,y,normalized)
                         // One table lookup serves both the center-weighted mean and
                         // the spot mean; no coordinate math remains in the loop.
                         val zone = maxOf(colZone[xi], nyZone)
@@ -501,7 +511,8 @@ object RawEttrSampler {
         val spotGreen = if (spotGreenCount > 0) {
             (spotGreenSum / spotGreenCount).toFloat().coerceIn(0f, 1f)
         } else Float.NaN
-        return EttrRawSample(levels, bins, saturated, totals, centerWeightedGreen, spotGreen)
+        return EttrRawSample(levels, bins, saturated, totals, centerWeightedGreen, spotGreen,
+            brightArea = near?.area(width, height, totals[1] + totals[2]), motionGrid = scene?.finish())
     }
 
     /** Canonical 2x2 Bayer-phase channels for one CFA layout; index is `(y&1)*2+(x&1)`. */

@@ -13,7 +13,7 @@ import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.Mockito.*
 
 /** Run the actual row builder and SettingsKit pass with stand-ins for Android views.
- * This catches a layout bug in which the current amount was sent to the help popup. */
+ * This catches the R3 bug in which the current amount was sent to the help popup. */
 class LucidSliderRowTest {
     @Test fun bothReadoutsStayInTheRowAndTrackSavedAndRejectedChanges() {
         val a = mock(Activity::class.java)

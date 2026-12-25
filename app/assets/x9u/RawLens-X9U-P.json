@@ -261,7 +261,7 @@
       },
       "lkr_lab_visible": {
         "t": "bool",
-        "v": true
+        "v": false
       },
       "lkr_middle_reference": {
         "t": "bool",
@@ -669,7 +669,7 @@
       },
       "raw_zsl_frame_count": {
         "t": "int",
-        "v": 6
+        "v": 8
       },
       "scope_mode": {
         "t": "string",

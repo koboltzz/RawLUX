@@ -15,6 +15,8 @@ import com.matthew.rawlens.MainActivity.Companion.DEFAULT_RAW_ZSL_FRAME_COUNT
 import com.matthew.rawlens.MainActivity.Companion.KEY_RAW_ZSL_FRAME_COUNT
 
 
+import com.matthew.rawlens.MainActivity.Companion.KEY_HDR_BRACKET_STOPS
+import com.matthew.rawlens.MainActivity.Companion.KEY_LKR_HDR_DEBUG
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
@@ -91,11 +93,11 @@ internal fun MainActivity.showBurstSettings(p: SettingsPage) {
         })
         content.addView(sectionDesc(
             "When on, the shutter saves one IMG_<ts>_BURST.craw instead of merging " +
-                "immediately: the whole ring in ZSL, a fresh burst of the selected frame count in other modes."
+                "immediately. ZSL Mode saves the full buffer. Other modes capture a fresh burst."
         ))
-        content.addView(sectionTitle("Zero shutter lag"))
+        content.addView(sectionTitle("ZSL Mode"))
         content.addView(SettingsSwitch(this).apply {
-            text = "RAW zero shutter lag"
+            text = "RAW buffering in ZSL Mode"
             setTextColor(getColor(R.color.text_primary))
             isChecked = captureExposureMode == CaptureExposureMode.ZSL
             setOnCheckedChangeListener { _, enabled ->
@@ -111,56 +113,90 @@ internal fun MainActivity.showBurstSettings(p: SettingsPage) {
         })
         content.addView(sectionDesc("Keeps full-resolution RAW frames in camera memory. Unsupported devices fall back to normal RAW."))
         content.addView(sectionTitle("Burst length"))
-        content.addView(sectionDesc("The shared slider keeps your chosen value. LK-R uses 2 to 30 frames for full 2× output and SR zoom, or 2 to 59 at sensor size. Three frames leave room for one short exposure and two reference frames. Actual limits depend on shutter time, memory, storage and camera buffers."))
         var selectedFrameCount = lensPreferences()
             .getInt(KEY_RAW_ZSL_FRAME_COUNT, DEFAULT_RAW_ZSL_FRAME_COUNT)
             .coerceIn(MIN_RAW_ZSL_FRAMES, MAX_RAW_ZSL_FRAMES)
         val frameCountLabel = TextView(this).apply {
-            text = rawZslFrameCountText(selectedFrameCount)
+            text = LuxBurstInfo.selected(selectedFrameCount)
             setTextColor(getColor(R.color.text_primary))
             textSize = 14f
             setPadding(dp(12), dp(8), dp(12), 0)
         }
         content.addView(frameCountLabel)
         val summary = TextView(this).apply {
-            setTextColor(getColor(R.color.text_primary))
+            setTextColor(getColor(R.color.text_secondary))
+            isSingleLine = false
         }
-        val autoHighlights = LkrTuning.prefs(this).getBoolean(LuxAutoBracket.KEY,false)
+        val autoHighlights = LkrTuning.prefs(this).getBoolean(LuxAutoBracket.KEY,true)
         val shortS = LkrTuning.prefs(this).getBoolean(Lucid.SHORT_S,true)
         updatePlan = {
-            val label = LuxBurstInfo.label(selectedFrameCount, mfsrSettings, captureExposureMode, shortS, burstCrawEnabled)
+            val label = LuxBurstInfo.label(selectedFrameCount, mfsrSettings, captureExposureMode,
+                shortS, burstCrawEnabled, autoHighlights)
             val n = mfsrSettings.activeFrameCount(selectedFrameCount)
-            val canSwitch = !burstCrawEnabled && LuxAutoBracket.resolve(autoHighlights, mfsrSettings,
+            val canSwitch = captureExposureMode == CaptureExposureMode.ZSL && !burstCrawEnabled && LuxAutoBracket.resolve(autoHighlights, mfsrSettings,
                 captureExposureMode, LuxAutoBracket.ISO, n, captureExposureMode == CaptureExposureMode.ZSL) != mfsrSettings.lkrHdr
-            summary.text = label + if (canSwitch)
+            val info = LuxBurstInfo.details(selectedFrameCount, mfsrSettings, captureExposureMode,
+                shortS, burstCrawEnabled, label)
+            val subjectHint = n>=7 && !burstCrawEnabled &&
+                LuxAutoHighlight.active(autoHighlights,mfsrSettings,captureExposureMode) &&
+                LkrTuning.prefs(this).getBoolean(LuxMotion.KEY,false)
+            val note = if (subjectHint) "\nMotion deblur can use one short frame in good light when saving JPEGs." else ""
+            summary.text = info + note + if (canSwitch)
                 "\nAuto at ISO ${LuxAutoBracket.ISO}+ · Highlights only when bracketing" else ""
-            summary.visibility = if (label.isEmpty()) View.GONE else View.VISIBLE
+            summary.visibility = View.VISIBLE
         }
-        updatePlan()
-        content.addView(SettingsSlider(this).apply {
+        fun commitBurst() {
+            if (lensPreferences().getInt(KEY_RAW_ZSL_FRAME_COUNT, DEFAULT_RAW_ZSL_FRAME_COUNT) == selectedFrameCount) return
+            lensPreferences().edit().putInt(KEY_RAW_ZSL_FRAME_COUNT, selectedFrameCount).apply()
+            controller.setRawZslFrameCount(selectedFrameCount)
+            setStatus("BURST / MERGE ×$selectedFrameCount")
+        }
+        val countSlider = SettingsSlider(this).apply {
             max = MAX_RAW_ZSL_FRAMES - MIN_RAW_ZSL_FRAMES
             progress = selectedFrameCount - MIN_RAW_ZSL_FRAMES
-            setOnSettingsSliderChangeListener(object : SettingsSlider.OnSettingsSliderChangeListener {
-                override fun onProgressChanged(
-                    seekBar: SettingsSlider,
-                    progress: Int,
-                    fromUser: Boolean
-                ) {
-                    selectedFrameCount = progress + MIN_RAW_ZSL_FRAMES
-                    frameCountLabel.text = rawZslFrameCountText(selectedFrameCount)
-                    updatePlan()
-                }
-
-                override fun onStartTrackingTouch(seekBar: SettingsSlider) = Unit
-
-                override fun onStopTrackingTouch(seekBar: SettingsSlider) {
-                    lensPreferences().edit()
-                        .putInt(KEY_RAW_ZSL_FRAME_COUNT, selectedFrameCount)
-                        .apply()
-                    controller.setRawZslFrameCount(selectedFrameCount)
-                    setStatus("BURST / MERGE ×$selectedFrameCount")
-                }
-            })
+            contentDescription = "Frames per photo"
+            setLabelFormatter { LuxBurstInfo.selected(it.toInt() + MIN_RAW_ZSL_FRAMES) }
+        }
+        fun stepButton(delta: Int) = TextView(this).apply {
+            text = if (delta < 0) "−" else "+"
+            contentDescription = if (delta < 0) "One fewer frame" else "One more frame"
+            gravity = android.view.Gravity.CENTER
+            textSize = 23f
+            setTextColor(getColor(R.color.accent))
+            val attr = android.util.TypedValue()
+            if (theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,attr,true))
+                setBackgroundResource(attr.resourceId)
+            setOnClickListener {
+                countSlider.progress = countSlider.progress + delta
+                commitBurst()
+            }
+        }
+        val less = stepButton(-1)
+        val more = stepButton(1)
+        fun refreshBurst() {
+            frameCountLabel.text = LuxBurstInfo.selected(selectedFrameCount)
+            less.isEnabled = selectedFrameCount > MIN_RAW_ZSL_FRAMES
+            more.isEnabled = selectedFrameCount < MAX_RAW_ZSL_FRAMES
+            less.alpha = if (less.isEnabled) 1f else .35f
+            more.alpha = if (more.isEnabled) 1f else .35f
+            updatePlan()
+        }
+        refreshBurst()
+        countSlider.setOnSettingsSliderChangeListener(object : SettingsSlider.OnSettingsSliderChangeListener {
+            override fun onProgressChanged(seekBar: SettingsSlider, progress: Int, fromUser: Boolean) {
+                selectedFrameCount = progress + MIN_RAW_ZSL_FRAMES
+                refreshBurst()
+            }
+            override fun onStartTrackingTouch(seekBar: SettingsSlider) = Unit
+            override fun onStopTrackingTouch(seekBar: SettingsSlider) = commitBurst()
+        })
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(4),0,dp(4),0)
+            addView(less,LinearLayout.LayoutParams(dp(48),dp(48)))
+            addView(countSlider,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f))
+            addView(more,LinearLayout.LayoutParams(dp(48),dp(48)))
         })
         content.addView(summary)
         content.addView(sectionTitle("ZSL capture"))
@@ -173,7 +209,7 @@ internal fun MainActivity.showBurstSettings(p: SettingsPage) {
                 setStatus(if (hybridTopup) "ZSL TOP-UP ON" else "ZSL TOP-UP OFF")
             }
         })
-        content.addView(sectionDesc("Top-up adds fresh frames when the zero shutter lag buffer has too few."))
+        content.addView(sectionDesc("In ZSL Mode, top-up adds fresh frames when the buffer has too few."))
         var latencyMs = lensPreferences().getInt(KEY_ZSL_REACTION_LATENCY_MS, 0)
             .coerceIn(0, ZslPolicy.MAX_REACTION_LATENCY_MS)
         fun latencyText() = "Reaction latency compensation: " + if (latencyMs == 0) "off" else "$latencyMs ms"
@@ -212,6 +248,33 @@ internal fun MainActivity.showBurstSettings(p: SettingsPage) {
             textSize = 12f
             setPadding(dp(12), 0, dp(12), dp(16))
         }.also(content::addView)
+        content.addView(sectionTitle("Separate DNG brackets"))
+        content.addView(sectionDesc("The Brackets quick control saves three individual DNGs at 0 and ±2 EV. Wide bracket uses ±4 EV. For a merged photo, use Auto Highlight or a manual preset in Exposure controls."))
+        val wide = SettingsSwitch(this).apply {
+            text = "Wide bracket (±4 EV)"
+            setTextColor(getColor(R.color.text_primary))
+            isChecked = hdrBracketStops() == 4
+            isEnabled = !lkrHdrDebugBracket()
+            setOnCheckedChangeListener { _, enabled ->
+                val stops = if (enabled) 4 else 2
+                lensPreferences().edit().putInt(KEY_HDR_BRACKET_STOPS, stops).apply()
+                setStatus("BRACKETS ±${stops} EV")
+                updateQuickControls()
+            }
+        }
+        content.addView(wide)
+        content.addView(SettingsSwitch(this).apply {
+            text = "LK-R test bracket"
+            setTextColor(getColor(R.color.text_primary))
+            isChecked = lkrHdrDebugBracket()
+            setOnCheckedChangeListener { _, enabled ->
+                wide.isEnabled = !enabled
+                lensPreferences().edit().putBoolean(KEY_LKR_HDR_DEBUG, enabled).apply()
+                setStatus(if (enabled) "HDR DEBUG" else "BRACKETS ±${hdrBracketStops()} EV")
+                updateQuickControls()
+            }
+        })
+        content.addView(sectionDesc("The LK-R test bracket overrides Wide bracket. It saves up to eight separate DNGs for offline HDR tests, including a long exposure up to 1/8 s. Neither option changes LK-R merges."))
         content.addView(sectionTitle("Burst gyro sidecars"))
         sidecarSettingsStatus = TextView(this).apply {
             text = sidecarFolderText()
@@ -224,17 +287,13 @@ internal fun MainActivity.showBurstSettings(p: SettingsPage) {
         })
         content.addView(TextView(this).apply {
             tag = "settings-description"
-            text = "Android forbids text sidecars under DCIM via MediaStore. " +
-                "RawLens asks for the photo folder on first install; choose " +
-                "DCIM/RawLens so burst.json + gyro/ land in " +
-                "DCIM/RawLens/<burst> next to the DNGs. Use the button above " +
-                "to re-grant after a reinstall or a revoked grant — no other " +
-                "permission is needed."
+            text = "Save burst.json and gyro data beside separate DNG frames for offline motion analysis. Choose the photo folder to grant access. This setting does not stabilise the viewfinder or change JPEG sharpness."
             setTextColor(getColor(R.color.text_secondary))
             textSize = 11f
             setPadding(0, 0, 0, dp(16))
         })
         markActive(burstTab)
         polish()
+        p.kit.collapseSection("Separate DNG brackets", "Separate DNG brackets", "Individual DNGs for offline tests")
         p.kit.collapseSection("Burst gyro sidecars", "Burst gyro sidecars", "Gyro data saved beside bursts")
 }

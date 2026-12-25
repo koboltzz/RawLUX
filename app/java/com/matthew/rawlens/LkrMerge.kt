@@ -100,11 +100,16 @@ internal object LkrMerge {
         val fullRes: Boolean = false,
         /** The frames are an LK-R HDR capture (0 EV reference first, then short / long frames). */
         val hdrBracket: Boolean = false,
+        val localNoise: Boolean = false,
+        val shortDenoise: Boolean? = null,
         val npuDenoise: Boolean = false,
         val noPrior: Boolean = false,
         /** Rebuild clipped highlights from the unclipped neighbours' local colour (Settings -> Merge). */
         val highlightRecovery: Boolean = true,
-        val denoiseStrength: Float = 0.6f
+        val denoiseStrength: Float = 0.6f,
+        val colorReference: LuxColorReference? = null,
+        val times: LuxStages? = null,
+        val motion: LuxMotion? = null
     )
 
     fun mergeDecoded(
@@ -118,6 +123,9 @@ internal object LkrMerge {
         if (frames.any { it.width != ref.width || it.height != ref.height || it.rowStride != ref.rowStride }) {
             Log.w(LOG_TAG, "mixed frame geometries, aborting")
             return null
+        }
+        settings.colorReference?.prepare(ref.width,ref.height,frames.size) { i ->
+            frames[i].metadata.let { it.exposureTimeNanos to it.sensitivityIso }
         }
         return mergeBuffers(context, frames.map { it.pixels.duplicate().also { b -> b.rewind() } },
             ref.width, ref.height, ref.rowStride, ref.normalization, ref.metadata, null, settings, stats)
@@ -156,11 +164,18 @@ internal object LkrMerge {
             return null
         }
         // Only an HDR capture merges with exposures: a normal burst stays bit-identical even if AE drifted.
+        settings.motion?.select(ordered, settings.hdrBracket)
         val exposures = if (settings.hdrBracket) hdrExposures(ordered.map { it.metadata }) else null
+        settings.colorReference?.prepare(w,h,ordered.size) { i ->
+            ordered[i].metadata.let { it.exposureTimeNanos to it.sensitivityIso }
+        }
         if (packed != null) {
             val decoded = ArrayList<java.nio.ByteBuffer>(planes.size)
             try {
-                planes.forEach { decoded += it.unpackPackedForMerge(packed) }
+                planes.forEach {
+                    RawLuxProgress.checkpoint()
+                    decoded += it.unpackPackedForMerge(packed)
+                }
                 releaseInputs?.invoke()
                 return mergeBuffers(context, decoded, w, h, w * 2, ref.norm, ref.metadata,
                     ref.frame.result, settings, stats, packedBits = 0, exposures = exposures)
@@ -176,10 +191,13 @@ internal object LkrMerge {
                 ref.frame.result, settings, stats, packedBits = 0, exposures = exposures)
         }
         if (releaseInputs != null) {
-            val t0 = SystemClock.elapsedRealtime()
-            val staged = stageFrames(sources, w, h, stride / 2, stageBits(ref.norm.whiteLevel))
+            val t0 = if (settings.times != null) SystemClock.elapsedRealtime() else 0L
+            // The local stability pass needs uint16 reference planes, also on
+            // devices that store 10 or 12 meaningful bits in RAW_SENSOR rows.
+            val keepLinear = settings.localNoise && !settings.noPrior && settings.denoiseStrength > 0f
+            val staged = stageFrames(sources, w, h, stride / 2, stageBits(ref.norm.whiteLevel,keepLinear))
             if (staged != null) {
-                Log.i(LOG_TAG, "lkr staged ${staged.buffers.size} frames at ${staged.bits} bits, " +
+                if (settings.times != null) Log.i(LOG_TAG, "lkr staged ${staged.buffers.size} frames at ${staged.bits} bits, " +
                     "${staged.buffers.sumOf { it.capacity().toLong() } / (1024 * 1024)} MB in " +
                     "${SystemClock.elapsedRealtime() - t0} ms; camera buffers released")
                 releaseInputs()
@@ -225,7 +243,8 @@ internal object LkrMerge {
      * Bits per sample for staging: what the white level needs, when that is at most
      * [MAX_PACKED_BITS] (above it packing saves little); otherwise plain 16.
      */
-    internal fun stageBits(whiteLevel: Float): Int {
+    internal fun stageBits(whiteLevel: Float, keepLinear: Boolean = false): Int {
+        if (keepLinear) return 16
         val white = whiteLevel.toInt()
         if (white <= 0) return 16
         val bits = 32 - Integer.numberOfLeadingZeros(white)
@@ -259,6 +278,9 @@ internal object LkrMerge {
         packedBits: Int = -1,
         exposures: FloatArray? = null
     ): MfsrMerge.MfsrResult? {
+        val times = requested.times
+        if (times != null && times.inputStart >= 0)
+            times.inputAndLockMs = SystemClock.elapsedRealtime() - times.inputStart
         // Zoom: centre crop solved at x2; the native side area-resamples the
         // solve to the sensor size (1.5x), 2x already lands on it.
         val zoomed = requested.zoom == LkrZoom.X1_5 || requested.zoom == LkrZoom.X2
@@ -276,20 +298,24 @@ internal object LkrMerge {
         else floatArrayOf(1f, 1f, 1f)
         configureUnet(context)
         val prefs = LkrTuning.prefs(context)
-        val saver = prefs.getBoolean(X9uPolicy.SAVER, false)
+        val saver = RawLuxProgress.saverOr { prefs.getBoolean(X9uPolicy.SAVER, false) }
         val power = context.getSystemService(android.os.PowerManager::class.java)
         fun thermalStatus() = runCatching { power?.currentThermalStatus }.getOrNull()
+        RawLuxProgress.checkpoint()
+        val waitStart = if (times != null) SystemClock.elapsedRealtime() else 0L
         LkrBridge.nativeAwaitShot()
+        times?.waitBeforeMs = SystemClock.elapsedRealtime() - waitStart
+        RawLuxProgress.checkpoint()
         val thermal = thermalStatus()
         val cores = Runtime.getRuntime().availableProcessors()
         val ram = MergeMemoryBudget.systemHeadroomBytes(context)
         val plan = X9uPolicy.plan(saver, thermal, cores, ram, settings.scale, buffers.size)
         val workers = plan.requested
-        // Keep the linear merge unchanged. The color pass is done on the finished JPEG bitmap.
+        // Lucid restores the X9U.1 linear path. The color pass is done on the finished JPEG bitmap.
         val chroma = 0f
         LkrBridge.nativeSetWorkers(workers)
         val tuning = X9uBurst.tune(buffers.size, settings.scale, settings.denoiseStrength,
-            !settings.noPrior && LkrTuning.prefs(context).getBoolean(X9uBurst.KEY_ADAPTIVE, true))
+            !settings.noPrior && (settings.shortDenoise ?: prefs.getBoolean(X9uBurst.KEY_ADAPTIVE, true)))
         LkrBridge.nativeSetCacheDir(context.codeCacheDir.absolutePath)
         // Learned per-device noise model as prior for the burst's own fit (as HDR+);
         // the native side declines when it is untrained for this ISO.
@@ -304,30 +330,42 @@ internal object LkrMerge {
         LkrBridge.nativeSetHighlightRecovery(settings.highlightRecovery)
         LkrBridge.nativeSetDenoiseStrength(tuning.mu)
         LkrBridge.nativeSetExposures(exposures)
-        if (exposures != null) Log.i(LOG_TAG, "lkr HDR bracket exposures (ref first): ${exposures.joinToString { "%.4g".format(it) }}")
-        val sample = RawLuxProgress.queue.singleShot()
+        if (times != null && exposures != null) Log.i(LOG_TAG, "lkr HDR bracket exposures (ref first): ${exposures.joinToString { "%.4g".format(it) }}")
+        val sample = if (times != null) RawLuxProgress.queue.singleShot() else null
         val t0 = SystemClock.elapsedRealtime()
         // packedBits >= 0: frames from LkrBridge.nativeStage (tight rows, packed when > 0).
-        val diagnostics = LkrMergeDiagnostics(context)
+        val diagnostics = if (times == null) null else runCatching {
+            LkrMergeDiagnostics(context) { LuxLensMeasurements.active(prefs, times) }
+        }.getOrNull()
+        settings.motion?.let {
+            RawLuxProgress.checkpoint()
+            it.track(buffers, w, h, rowStrideBytes, packedBits, settings.crop,
+                norm.blackLevels.average().toFloat(), norm.whiteLevel)
+        }
+        RawLuxProgress.bindNative()
+        val nativeStart = if (times != null) SystemClock.elapsedRealtime() else 0L
         val rgb = try {
+            RawLuxProgress.checkpoint()
             if (packedBits >= 0) LkrBridge.nativeMergeStaged(
                 buffers.toTypedArray(), w, h, packedBits, cfa, norm.blackLevels.toFloatArray(),
                 norm.whiteLevel, wb, settings.scale, settings.tile, settings.overlap, settings.crop,
                 settings.dctPrior,
                 stats,
                 settings.tuning,
-                outW, outH
+                outW, outH, settings.colorReference?.request(), times != null
             ) else LkrBridge.nativeMerge(
                 buffers.toTypedArray(), w, h, rowStrideBytes / 2, cfa, norm.blackLevels.toFloatArray(),
                 norm.whiteLevel, wb, settings.scale, settings.tile, settings.overlap, settings.crop,
                 settings.dctPrior,
                 stats,
                 settings.tuning,
-                outW, outH
+                outW, outH, settings.colorReference?.request(), times != null
             )
         } finally {
-            diagnostics.close()
-            LkrBridge.nativeLastProfile().lineSequence().filter { it.isNotBlank() }.forEach {
+            times?.coreMs = SystemClock.elapsedRealtime() - nativeStart
+            RawLuxProgress.unbindNative()
+            diagnostics?.close()
+            if (times != null) LkrBridge.nativeLastProfile().lineSequence().filter { it.isNotBlank() }.forEach {
                 Log.i(LOG_TAG, "LK-R native: $it")
             }
         } ?: return null
@@ -336,60 +374,80 @@ internal object LkrMerge {
         // > 1: HDR bracket merge, or highlight reconstruction rebuilt clipped channels above the clip.
         val hdrWhite = stats[LkrBridge.STAT_HDR_WHITE].takeIf { it.isFinite() && it > 1f } ?: 1f
         val oh = stats[LkrBridge.STAT_OUT_H].toInt()
+        val postStart = if (times != null) SystemClock.elapsedRealtime() else 0L
         LkrBridge.nativeAwaitShot()
+        times?.waitAfterMs = SystemClock.elapsedRealtime() - postStart
         val actualWorkers = stats[LkrBridge.STAT_WORKERS].toInt().coerceIn(1, workers)
         // Sample the native result before denoise and lens shading. The HDR white
         // returned by the solver alone says nothing about the area above reference white.
-        val highlightReport = LuxHighlights.sample(rgb, ow, oh)?.description()
-        val flatStart = SystemClock.elapsedRealtime()
+        val highlightReport = if (times != null) LuxHighlights.sample(rgb, ow, oh)?.description() else null
+        val flatStart = if (times != null) SystemClock.elapsedRealtime() else 0L
         val reduced = X9uResidual.reduce(rgb, ow, oh, stats[LkrBridge.STAT_NOISE_A],
             stats[LkrBridge.STAT_NOISE_B], tuning.amount, chroma, wb[0], wb[2], actualWorkers)
+        val linearRows = packedBits <= 0 && rowStrideBytes == w * 2
+        val local = settings.localNoise && !settings.noPrior && linearRows &&
+            X9uResidual.adaptive(rgb,ow,oh,stats[LkrBridge.STAT_NOISE_A],stats[LkrBridge.STAT_NOISE_B],
+                settings.denoiseStrength,buffers,w,h,settings.crop,norm.blackLevels.average().toFloat(),norm.whiteLevel,exposures)
         val mergeDone = SystemClock.elapsedRealtime()
-        val flatMs = if (reduced) mergeDone - flatStart else 0L
+        times?.linearMs = mergeDone - flatStart
+        times?.movedWindows = stats.getOrNull(LkrBridge.STAT_MOVED_WINDOWS)?.toInt() ?: 0
+        times?.sceneCells = stats.getOrNull(LkrBridge.STAT_SCENE_CELLS)?.toInt() ?: 0
+        times?.sceneSeams = stats.getOrNull(LkrBridge.STAT_SCENE_SEAMS)?.toInt() ?: 0
+        times?.sceneBias = stats.getOrNull(LkrBridge.STAT_SCENE_BIAS)?.toInt() ?: 0
+        times?.scenePixels = stats.getOrNull(LkrBridge.STAT_SCENE_PIXELS)?.toInt() ?: 0
+        times?.clippedWindows = stats.getOrNull(LkrBridge.STAT_CLIPPED_WINDOWS)?.toInt() ?: 0
+        times?.tileRescues = stats.getOrNull(LkrBridge.STAT_TILE_RESCUES)?.toInt() ?: 0
+        times?.rangeRescues = stats.getOrNull(LkrBridge.STAT_RANGE_RESCUES)?.toInt() ?: 0
+        times?.rawWorkers = actualWorkers
+        times?.localApplied = local
+        val flatMs = if (times != null && (reduced || local)) mergeDone - flatStart else 0L
         val mergeMs = mergeDone - t0
         val tiles = stats[LkrBridge.STAT_TILES].toInt()
         val allowed = stats.getOrNull(LkrBridge.STAT_ALLOWED_WORKERS)?.toInt()?.takeIf { it > 0 } ?: workers
-        val decision = plan.description(actualWorkers, allowed, tiles)
-        if (sample != null && sample == RawLuxProgress.queue.singleShot() && thermal != null && thermal in 0..1 &&
+        val decision = if (times == null) null else plan.description(actualWorkers, allowed, tiles)
+        if (times != null && sample != null && sample == RawLuxProgress.queue.singleShot() && thermal != null && thermal in 0..1 &&
             thermal == thermalStatus() && (saver || actualWorkers >= 2)) {
             // Keep a small, local timing history. It must never prevent an image from being saved.
             runCatching {
                 val key = listOf(metadata.cameraId, w, h, ow, oh, buffers.size, settings.zoom.name,
                     settings.scale, tiles, exposures != null, settings.noPrior, settings.npuDenoise,
-                    settings.tuning.contentHashCode(), tuning.mu, tuning.amount,
-                    settings.dctPrior, settings.highlightRecovery, settings.denoiseStrength,
+                    settings.tuning.contentHashCode(), tuning.mu, tuning.amount, local,
+                    settings.dctPrior, settings.highlightRecovery, settings.denoiseStrength, settings.motion != null,
                     stats[LkrBridge.STAT_BACKEND].toInt(), thermal, power?.isInteractive,
                     power?.isPowerSaveMode).joinToString("|")
-                LuxMergeTiming.record(context, key, saver, mergeMs, buffers.size, ow, oh)
+                LuxLensMeasurements.publish(prefs, times) {
+                    LuxMergeTiming.record(context, key, saver, mergeMs, buffers.size, ow, oh)
+                }
             }.onFailure { Log.w(LOG_TAG, "LK-R timing unavailable", it) }
         }
-        val filterStatus = String.format(java.util.Locale.US,
+        val filterStatus = if (times == null) null else (if(local) "Local NR · " else "") + String.format(java.util.Locale.US,
             "LK-R %.2f · flat %.0f%% · ISO %s\n%s · %.1f s",
             tuning.mu, if (reduced) tuning.amount * 100f else 0f,
             metadata.sensitivityIso?.toString() ?: "?", decision, mergeMs / 1000.0)
         // Lens shading on the merged RGB, as MFSR does (sensor-resolution maps); blown highlights stay white
         // through the gains (the merge made them neutral; see MfsrMerge.shadePixel).
         // Zoomed output maps each pixel back to its sensor position in the crop.
-        val beforeShading = SystemClock.elapsedRealtime()
+        val beforeShading = if (times != null) SystemClock.elapsedRealtime() else 0L
         val region = settings.crop ?: intArrayOf(0, 0, w, h)
         RawPreDemosaicPipeline.lensShadingModel(metadata)?.let {
             // Output pixel -> RAW buffer position -> sensor position (buffer origin on the sensor + binning scale,
             // as the single-frame develop does; 2026-12-05 white-corner fix for cropped / binned RAW readouts).
             val (ox, oy) = RawPreDemosaicPipeline.shadingOrigin(metadata)
             val k = RawPreDemosaicPipeline.shadingScale(metadata, w, h)
-            Log.i(LOG_TAG, "lkr lens shading: origin $ox,$oy scale $k buffer ${w}x$h active ${metadata.activeArray?.width}x${metadata.activeArray?.height}")
+            if (times != null) Log.i(LOG_TAG, "lkr lens shading: origin $ox,$oy scale $k buffer ${w}x$h active ${metadata.activeArray?.width}x${metadata.activeArray?.height}")
             MfsrMerge.applyShadingMapped(rgb.asFloatBuffer(), ow, oh, it,
                 ox + (region[0] * k).toInt(), oy + (region[1] * k).toInt(),
                 region[2] * k / ow, region[3] * k / oh, highlightWb = wb, white = hdrWhite)
         }
-        val shadingMs = SystemClock.elapsedRealtime() - beforeShading
+        val shadingMs = if (times != null) SystemClock.elapsedRealtime() - beforeShading else 0L
+        times?.shadingMs = shadingMs
         rgb.rewind()
-        Log.i(LOG_TAG, "lkr ${ow}x$oh s=${settings.scale} K=${buffers.size} tiles=${stats[LkrBridge.STAT_TILES].toInt()} " +
+        if (times != null) Log.i(LOG_TAG, "lkr ${ow}x$oh s=${settings.scale} K=${buffers.size} tiles=${stats[LkrBridge.STAT_TILES].toInt()} " +
             "sigma=%.5f merge %d ms (coarse %.0f tiles %.0f gpu %.0f prior %.0f)".format(
                 stats[LkrBridge.STAT_SIGMA], mergeMs, stats[LkrBridge.STAT_MS_COARSE],
                 stats[LkrBridge.STAT_MS_TILES], stats[LkrBridge.STAT_MS_GPU], stats[LkrBridge.STAT_MS_PRIOR]))
         return MfsrMerge.MfsrResult(rgb, ow, oh, buffers.size, mergeMs, metadata, result,
-            buildString {
+            if (times == null) "" else buildString {
                 append("- Tile size: ${if (settings.tile > 0) settings.tile.toString() else "auto"}, overlap: ${settings.overlap}\n")
                 append("- Lens shading: $shadingMs ms\n")
                 append("- Tiles: ${stats[LkrBridge.STAT_TILES].toInt()}\n")

@@ -107,6 +107,9 @@ class Gles31JpegOutputProcessor(context: Context) {
 
             val outputProgram = outputProgram()
             GLES31.glUseProgram(outputProgram)
+            val strength = if (resolved.adaptiveHighlights && resolved.toneMapper == PhotoToneMapper.AGX)
+                resolved.luxHighlightStrength.coerceIn(0f, 1f) else 0f
+            GLES31.glUniform1f(location(outputProgram, "u_luxStrength"), strength)
             photoLut.bind(outputProgram, resolved.photoLut)
             GLES31.glBindImageTexture(
                 0, scene.textureId, 0, false, 0, GLES31.GL_READ_ONLY, GLES30.GL_RGBA16F
@@ -327,7 +330,11 @@ class Gles31JpegOutputProcessor(context: Context) {
         check(previousThread == null || previousThread == thread) {
             "JPEG output program must stay on AMaZE's owning worker thread"
         }
-        if (program == 0) program = compile("#define RAWLENS_STILL_SDR 1\n$shaderSource")
+        if (program == 0) {
+            program = compile("#define RAWLENS_STILL_SDR 1\n#define RAWLUX_AGX 1\n$shaderSource")
+            GLES31.glUseProgram(program)
+            GLES31.glUniform4fv(location(program, "u_luxCurve[0]"), 64, LuxAgxCurve.delta, 0)
+        }
         programThread = thread
         return program
     }

@@ -7,6 +7,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LkrStageBitsTest {
+    @Test fun localReferencePlanesRemainLinearAtEverySensorDepth() {
+        for (white in listOf(1023f,2047f,4095f,16383f,65535f))
+            assertEquals(16,LkrMerge.stageBits(white,true))
+    }
     @Test fun packsAtTheDepthTheWhiteLevelNeedsUpToTwelveBits() {
         assertEquals(10, LkrMerge.stageBits(1023f))
         assertEquals(11, LkrMerge.stageBits(1024f))   // one above 10 bits needs 11

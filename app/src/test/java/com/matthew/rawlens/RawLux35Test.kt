@@ -4,7 +4,7 @@ package com.matthew.rawlens
 import org.junit.Assert.*
 import org.junit.Test
 
-class RawLuxEdgeFilterTest {
+class RawLux35Test {
     @Test fun noEdgeCostByDefaultAndNoChangeToOtherSliders() {
         for (c in 0..100) for (iso in listOf(null, 100, 1600, 3200, 6400, 12800, 16000, 51200)) {
             val off = LuxJpeg(c, 21, 12)

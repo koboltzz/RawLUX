@@ -32,9 +32,16 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
+    internal var rawPreview: RawViewfinder? = null
+    private var overlayVisible = false
+    private fun syncRawColor() {
+        rawPreview?.peakColor = if (overlayVisible) peakingColor.argb else 0
+    }
+
     var peakingColor: FocusPeakingColor = FocusPeakingColor.GREEN
         set(value) {
             field = value
+            syncRawColor()
             maskPaint.colorFilter = PorterDuffColorFilter(value.argb, PorterDuff.Mode.SRC_IN)
             contentDescription = "Focus peaking ${value.label.lowercase()}"
             invalidate()
@@ -67,6 +74,8 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
     private val handler = Handler(Looper.getMainLooper())
     private val overlayLocation = IntArray(2)
     private val sourceLocation = IntArray(2)
+    private val previewMatrix = android.graphics.Matrix()
+    private val mapped = RectF()
     private val inset = RectF()
     private val sampledArea = RectF()
     private val insetClip = Path()
@@ -107,6 +116,12 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
         clearLoupe()
     }
 
+    internal fun reprojectZoom(ratio: Float) {
+        if (targetX.isFinite()) targetX = .5f + (targetX - .5f) * ratio
+        if (targetY.isFinite()) targetY = .5f + (targetY - .5f) * ratio
+        clear()
+    }
+
     internal fun resetTarget() {
         targetX = Float.NaN
         targetY = Float.NaN
@@ -128,6 +143,9 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
         invalidate()
     }
 
+    // A heavier mask is useful only while the live preview itself is at full rate.
+    private val power by lazy { context.getSystemService(android.os.PowerManager::class.java) }
+    private val maskBudget = LuxPreviewDetail.MaskBudget()
     private val pollPreview = object : Runnable {
         override fun run() {
             if (!isShown || windowVisibility != VISIBLE) return
@@ -138,6 +156,8 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
+        overlayVisible = isVisible
+        syncRawColor()
         removeCallbacks(pollPreview)
         if (isVisible) post(pollPreview) else clear()
     }
@@ -149,37 +169,59 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
             clear()
             currentSource = source
         }
-        if (source == null || copyPending) return
+        if (source == null) return
+        val inline = (source as? RawViewfinder)?.inlinePeaking == true
+        if (inline && (copyPending || previewMask != null)) {
+            copyGeneration++
+            previewMask = null
+            removeCallbacks(expirePreview)
+            invalidate()
+        }
+        if (inline && !magnifierEnabled || !inline && copyPending) return
         val surfaceFrame = source.holder.surfaceFrame
         if (source.width <= 0 || source.height <= 0 || surfaceFrame.isEmpty) return
-        getLocationInWindow(overlayLocation)
-        source.getLocationInWindow(sourceLocation)
-        val offsetX = sourceLocation[0] - overlayLocation[0]
-        val offsetY = sourceLocation[1] - overlayLocation[1]
-        val visible = RectF(offsetX.toFloat(), offsetY.toFloat(),
-            (offsetX + source.width).toFloat(), (offsetY + source.height).toFloat())
+        // A displayed SurfaceView has already been rotated and aspect-filled by
+        // its renderer. Map its actual on-screen extent, including LK-R zoom, into
+        // the overlay. Applying contentTransform again would double the crop.
+        previewMatrix.reset()
+        source.transformMatrixToGlobal(previewMatrix)
+        transformMatrixToLocal(previewMatrix)
+        mapped.set(0f, 0f, source.width.toFloat(), source.height.toFloat())
+        previewMatrix.mapRect(mapped)
+        if (mapped.isEmpty) return
+        val x = LuxPreviewAxis(mapped.left, mapped.width(), surfaceFrame.width())
+        val y = LuxPreviewAxis(mapped.top, mapped.height(), surfaceFrame.height())
+        val visible = RectF(mapped)
         clipBounds?.let { if (!visible.intersect(RectF(it))) return }
         if (!visible.intersect(0f, 0f, width.toFloat(), height.toFloat())) return
 
-        val scaleX = surfaceFrame.width().toFloat() / source.width
-        val scaleY = surfaceFrame.height().toFloat() / source.height
         fun surfaceRect(area: RectF) = Rect(
-            ((area.left - offsetX) * scaleX).roundToInt(),
-            ((area.top - offsetY) * scaleY).roundToInt(),
-            ((area.right - offsetX) * scaleX).roundToInt(),
-            ((area.bottom - offsetY) * scaleY).roundToInt()
+            x.toBuffer(area.left), y.toBuffer(area.top),
+            x.toBuffer(area.right), y.toBuffer(area.bottom)
         )
 
+        if (inline) {
+            requestLoupe(source, visible, ::surfaceRect)
+            return
+        }
         val sourceRect = surfaceRect(visible)
         if (sourceRect.isEmpty) return
+        val destination = RectF(x.toScreen(sourceRect.left), y.toScreen(sourceRect.top),
+            x.toScreen(sourceRect.right), y.toScreen(sourceRect.bottom))
         val generation = copyGeneration
         copyPending = true
-        val accepted = copyPreview(source, sourceRect, MAX_PREVIEW_EDGE) { image, mask ->
+        val started = android.os.SystemClock.uptimeMillis()
+        val edge = maskBudget.edge((source as? RawViewfinder)?.previewZoom ?: 1f,
+            power?.isPowerSaveMode == true, started)
+        val accepted = copyPreview(source, sourceRect, edge) { image, mask ->
+            val finished = android.os.SystemClock.uptimeMillis()
+            if (generation == copyGeneration) maskBudget.complete(edge, finished - started,
+                LiveScopes.FOCUS_PEAKING_INTERVAL_MS, finished)
             spareBitmap = image
             copyPending = false
             if (mask != null && generation == copyGeneration && isShown && previewSource?.invoke() === source) {
                 previewMask = mask
-                previewBounds.set(visible)
+                previewBounds.set(destination)
                 removeCallbacks(expirePreview)
                 postDelayed(expirePreview, MASK_TIMEOUT_MS)
                 invalidate()
@@ -194,7 +236,7 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
     private var spareLoupeBitmap: Bitmap? = null
 
     private fun requestLoupe(source: SurfaceView, visible: RectF, surfaceRect: (RectF) -> Rect) {
-        if (loupePending) return
+        if (loupePending || targetX < 0f || targetX > 1f || targetY < 0f || targetY > 1f) return
         val margin = 12f * density
         val size = minOf(144f * density, visible.width() * 0.36f, visible.height() * 0.36f)
         val cropSize = size / MAGNIFICATION
@@ -245,9 +287,15 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
         val spare = if (loupe) spareLoupeBitmap else spareBitmap
         val buffer = spare?.takeIf { it.width == width && it.height == height }
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        // The small optional loupe copy already contains the inline contours.
+        val composited = loupe && (source as? RawViewfinder)?.inlinePeaking == true
         return try {
             PixelCopy.request(source, rect, buffer, { result ->
-                val mask = if (result == PixelCopy.SUCCESS) NativeFocusPeaking.displayMask(buffer) else null
+                val mask = when {
+                    result != PixelCopy.SUCCESS -> null
+                    composited -> buffer
+                    else -> NativeFocusPeaking.displayMask(buffer)
+                }
                 handler.post { onResult(buffer, mask) }
             }, peakingWorker)
             true
@@ -263,7 +311,8 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (currentSource == null || previewSource?.invoke() !== currentSource) return
-        previewMask?.let { canvas.drawBitmap(it, null, previewBounds, maskPaint) }
+        if ((currentSource as? RawViewfinder)?.inlinePeaking != true)
+            previewMask?.let { canvas.drawBitmap(it, null, previewBounds, maskPaint) }
         drawInset(canvas)
     }
 
@@ -280,7 +329,7 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
         val saved = canvas.save()
         canvas.clipPath(insetClip)
         canvas.drawBitmap(image, null, inset, bitmapPaint)
-        canvas.drawBitmap(mask, null, inset, maskPaint)
+        if (mask !== image) canvas.drawBitmap(mask, null, inset, maskPaint)
         canvas.restoreToCount(saved)
         canvas.drawRoundRect(inset, radius, radius, uiPaint)
     }
@@ -292,7 +341,6 @@ class FocusPeakingOverlayView @JvmOverloads constructor(
 
     private companion object {
         const val MAGNIFICATION = 4f
-        const val MAX_PREVIEW_EDGE = 640
         const val MAX_LOUPE_EDGE = 144
         const val MASK_TIMEOUT_MS = 300L
 

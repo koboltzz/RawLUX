@@ -13,5 +13,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = 'RawLUX'
+rootProject.name = 'RawLensX9U'
 include ':app', ':tools:sr-pipeline'

@@ -70,6 +70,76 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
     fun markActive(active: Button) = p.markActive(active)
     val generalTab = p.tabs[0]
         content.removeAllViews()
+        val saverPrefs = LkrTuning.prefs(this)
+        fun saving() = saverPrefs.getBoolean(X9uPolicy.SAVER,false)
+        val menu = p.preview
+        val resolution = Button(this)
+        val resolutionHint = p.kit.inlineHint("")
+        fun refreshResolution() {
+            val locked = saving()
+            resolution.isEnabled = !locked
+            resolution.alpha = if (locked) .45f else 1f
+            resolution.text = "Preview resolution: " + menu.label(vfResolution,locked)
+            resolutionHint.text = menu.hint(locked)
+        }
+        resolution.setOnClickListener {
+            if (saving()) return@setOnClickListener
+            menu.choose(this,vfResolution) { selected ->
+                selectVfResolution(selected)
+                refreshResolution()
+            }
+        }
+        refreshResolution()
+
+        val queue = p.kit.settingsCheck("CRAW Live v2", LuxDiskQueue.liveEnabled(saverPrefs))
+        val queueHint = p.kit.inlineHint("")
+        val am = getSystemService(android.app.ActivityManager::class.java)
+        val ram = android.app.ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }.totalMem / (1024*1024)
+        var refreshingQueue = false
+        fun refreshQueue() {
+            refreshingQueue = true
+            val saver = saving()
+            val live = LuxDiskQueue.liveEnabled(saverPrefs)
+            queue.isChecked = live
+            queue.isEnabled = !saver
+            queue.alpha = if (saver) .45f else 1f
+            queueHint.text = if (saver) {
+                "Battery saver uses Original RAW. The single merge worker skips CRAW decompression to keep long queues moving. New bursts need more temporary storage. Your CRAW choice returns when you turn Battery saver off."
+            } else {
+                (if (live) "CRAW Live v2" else "Original RAW") + "\n" +
+                    "CRAW saves temporary storage with lossless compression. Original RAW uses less CPU for packing. Both need similar RAM during merging. Busy bursts can use Original RAW.\n" +
+                    LuxDiskQueue.recommendation(false, am?.isLowRamDevice == true, ram,
+                        Runtime.getRuntime().availableProcessors())
+            }
+            refreshingQueue = false
+        }
+        queue.setOnCheckedChangeListener { _, checked ->
+            if (!refreshingQueue && !saving()) {
+                saverPrefs.edit().putBoolean(LuxDiskQueue.LIVE, checked).apply()
+                refreshQueue()
+            }
+        }
+        refreshQueue()
+        content.addView(sectionTitle("Battery"))
+        content.addView(p.kit.luxSwitch("Battery saver", menu.saverDescription(), saving()) { checked ->
+            saverPrefs.edit().putBoolean(X9uPolicy.SAVER,checked).apply()
+            applyLuxSaver(checked)
+            refreshQueue()
+            refreshResolution()
+        })
+        content.addView(queue)
+        content.addView(queueHint)
+        content.addView(sectionDesc("The RAW preview changes immediately. Your previous choice returns when you turn Battery saver off. Android power saving and heavy load can reduce resolution further."))
+        content.addView(sectionDesc("From the next merge, LK-R uses one worker with short pauses and JPEG filters use one thread. With Battery saver off, they use up to three and four workers respectively."))
+        content.addView(sectionDesc((if (LuxLensMeasurements.enabled(saverPrefs)) LuxMergeTiming.read(this) else LuxMergeTiming.EXAMPLE) + " The energy example assumes a 25% drop in power. It is not a battery measurement."))
+        content.addView(p.kit.settingsCheck("Pause camera while in Settings", pauseCameraInSettings()).apply {
+            setOnCheckedChangeListener { _, on ->
+                lensPreferences().edit().putBoolean(KEY_PAUSE_CAMERA_IN_SETTINGS, on).apply()
+                if (on) pauseCameraForSettings() else startCameraWhenReady()
+            }
+        })
+        content.addView(sectionDesc("Saves battery by closing the camera while Settings is open. Active recordings continue."))
+
         content.addView(sectionTitle("Shutter"))
         content.addView(SettingsSwitch(this).apply {
             text = "Shutter sound"
@@ -90,7 +160,7 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
         val strengthSlider = SettingsSlider(this).apply {
             max = 100
             progress = hapticsStrength
-            contentDescription = "Photo vibration strength"
+            contentDescription = "Shutter button vibration strength"
             isEnabled = hapticsEnabled
             setOnSettingsSliderChangeListener(object : SettingsSlider.OnSettingsSliderChangeListener {
                 override fun onProgressChanged(seekBar: SettingsSlider, progress: Int, fromUser: Boolean) {
@@ -102,7 +172,7 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
             })
         }
         content.addView(SettingsSwitch(this).apply {
-            text = "Photo vibration"
+            text = "Shutter button vibration"
             isChecked = hapticsEnabled
             setOnCheckedChangeListener { _, enabled ->
                 lensPreferences().edit().putBoolean(KEY_SHUTTER_HAPTICS, enabled).apply()
@@ -115,7 +185,7 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
         strengthSlider.visibility = strengthLabel.visibility
         content.addView(strengthLabel)
         content.addView(strengthSlider)
-        content.addView(sectionDesc("One vibration per photo or burst. 0% disables vibration. On phones without intensity control, strength adjusts pulse length."))
+        content.addView(sectionDesc("Feel a short vibration when the shutter accepts a tap. Set the strength to 0% to turn it off. On phones without intensity control, strength adjusts pulse length."))
         content.addView(sectionTitle("RAW capture"))
         content.addView(p.kit.navRow("DNG sensor calibration", "Black and white levels, noise and color") {
             showDngMetadataOverrideEditor()
@@ -190,6 +260,28 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
         ))
 
         content.addView(sectionTitle("Viewfinder"))
+        content.addView(resolution)
+        content.addView(resolutionHint)
+        val steady = lensPreferences().getBoolean(LuxSteadyPreview.KEY, false)
+        val warning = LuxSwitchRow(p.kit, "Camera shake warning",
+            "With Steady viewfinder on, warns about sustained shake during long telephoto bursts. Hold steady to reduce blur at slow shutter speeds.",
+            lensPreferences().getBoolean(LuxShakeNotice.KEY,LuxShakeNotice.DEFAULT)) { enabled ->
+            lensPreferences().edit().putBoolean(LuxShakeNotice.KEY, enabled).apply()
+            refreshSteadyPreview()
+        }
+        fun refreshWarning(enabled: Boolean) {
+            warning.disabledBecause(if (enabled) null else
+                "Turn on Steady viewfinder above to restore your saved choice. The warning alerts you to shake that the stabilized preview can hide.")
+        }
+        refreshWarning(steady)
+        content.addView(p.kit.luxSwitch("Steady viewfinder",
+            "Smooths the RAW photo preview on all supported rear lenses. Preview zoom is 3%, or 5% from 55 mm equivalent. Photos and OIS stay unchanged.",
+            steady) { enabled ->
+            lensPreferences().edit().putBoolean(LuxSteadyPreview.KEY, enabled).apply()
+            refreshWarning(enabled)
+            refreshSteadyPreview()
+        })
+        content.addView(warning.view)
         content.addView(Button(this).apply {
             fun refresh() { text = "RAW camera streams: ${controller.rawStreamMode().label}" }
             refresh()
@@ -228,16 +320,6 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
                 "look. Some phones cannot run a preview stream together with RAW; they stay on " +
                 "the RAW viewfinder."
         ))
-        // GPU VF: selectable superpixel resolution (480/640 full-rate / 960 balanced / 1080 detail).
-        content.addView(Button(this).apply {
-            text = "Preview resolution: ${vfResolution}px"
-            setOnClickListener {
-                p.kit.choose("Preview resolution", VfResolution.OPTIONS.toList(), vfResolution, { "${it}px" }) { picked ->
-                    selectVfResolution(picked)
-                    text = "Preview resolution: ${vfResolution}px"
-                }
-            }
-        })
         content.addView(Button(this).apply {
             text = "Preview: " + vfPreviewModeChoice().let { (mode, label) -> label(mode) }
             setOnClickListener {
@@ -353,17 +435,15 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
             }
         })
 
-        content.addView(sectionTitle("Battery"))
-        content.addView(p.kit.settingsCheck("Pause camera while in Settings", pauseCameraInSettings()).apply {
-            setOnCheckedChangeListener { _, on ->
-                lensPreferences().edit().putBoolean(KEY_PAUSE_CAMERA_IN_SETTINGS, on).apply()
-                if (on) pauseCameraForSettings() else startCameraWhenReady()
-            }
-        })
-        content.addView(sectionDesc("Saves battery by closing the camera while Settings is open. Active recordings continue."))
-
         content.addView(sectionTitle("Settings backup"))
-        content.addView(sectionDesc("One JSON file with every setting: camera, JPEG, video, exposure, burst, denoise, lenses, DNG calibration, and PROGRAM profiles. Importing replaces all settings and asks for a restart."))
+        content.addView(sectionDesc("You’re in RawLUX " + BuildConfig.VERSION_NAME +
+            ". To move your settings to another version, export a JSON file here, then return to the other app to import it."))
+        content.addView(Button(this).apply {
+            text = "Import from previous RawLUX"
+            setOnClickListener { previousRelease.choose() }
+        })
+        content.addView(sectionDesc("Copy saved choices from an installed release. Settings missing from the older version keep their current values. R1.0 requires its JSON export."))
+        content.addView(sectionDesc("A full JSON backup includes RawLUX, JPEG, video, exposure, burst, denoise, lenses, DNG and PROGRAM settings. File import replaces the included stores. Reconnect folders and custom LUT files separately."))
         content.addView(Button(this).apply {
             text = "Export settings to JSON"
             setOnClickListener { settingsTransfer.export() }
@@ -371,17 +451,15 @@ internal fun MainActivity.showGeneralSettings(p: SettingsPage) {
         content.addView(Button(this).apply {
             text = "Import settings from JSON"
             setOnClickListener {
-                RawLensDialogBuilder(this@showGeneralSettings)
-                    .setTitle("Import settings?")
-                    .setMessage("This replaces ALL current settings with the file contents. Export first to keep a backup.")
-                    .setPositiveButton("Choose file") { _, _ -> settingsTransfer.import() }
-                    .setNegativeButton("Cancel", null)
-                    .show()
+                LuxPanel(this@showGeneralSettings, "Import settings?")
+                    .body("This replaces the settings included in the file. Export first to keep a backup.")
+                    .action("Choose file") { settingsTransfer.import() }
+                    .action("Cancel").show()
             }
         })
         markActive(generalTab)
         polish()
         p.kit.collapseSection("RAW capture", "RAW capture", "DNG calibration, compression and vendor keys")
         p.kit.collapseSection("Viewfinder", "Viewfinder", "Camera streams, preview, exposure overlay and RAW meter")
-        p.kit.collapseSection("Settings backup", "Backup & restore", "Export or import your preferences")
+        p.kit.collapseSection("Settings backup", LuxMigration.BACKUP_PAGE, "Previous RawLUX version or JSON file")
 }

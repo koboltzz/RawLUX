@@ -7,6 +7,7 @@ import java.nio.ByteBuffer
 /** One lazily allocated LUT per owning GL context; call close before destroying it. */
 internal class Aces2Gl {
     private var texture = 0
+    private var ntrl = 0
 
     fun bind(program: Int, mode: Int, look: FloatArray = ToneLook.DEFAULT) {
         val lookLocation = GL.glGetUniformLocation(program, ToneLook.UNIFORM)
@@ -14,10 +15,33 @@ internal class Aces2Gl {
         val location = GL.glGetUniformLocation(program, "u_aces2")
         if (location < 0) return
         GL.glUniform1i(location, 7)
-        if (mode != PhotoToneMapper.ACES_2.shaderMode) return
+        if (mode != PhotoToneMapper.ACES_2.shaderMode && mode != PhotoToneMapper.NTRL.shaderMode) return
         val previous = IntArray(1)
         GL.glGetIntegerv(GL.GL_ACTIVE_TEXTURE, previous, 0)
         GL.glActiveTexture(GL.GL_TEXTURE0 + 7)
+        if (mode == PhotoToneMapper.NTRL.shaderMode) {
+            try {
+                if (ntrl == 0) {
+                    val raw = LuxNtrl.nodes
+                    val pixels = ByteBuffer.allocateDirect(raw.size * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+                    pixels.put(raw).rewind()
+                    val ids = IntArray(1)
+                    GL.glGenTextures(1, ids, 0)
+                    check(ids[0] != 0) { "Could not allocate NTRL LUT" }
+                    ntrl = ids[0]
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, ntrl)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+                    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, android.opengl.GLES30.GL_RGB32F,
+                        1089, 33, 0, GL.GL_RGB, GL.GL_FLOAT, pixels)
+                } else GL.glBindTexture(GL.GL_TEXTURE_2D, ntrl)
+            } finally {
+                GL.glActiveTexture(previous[0])
+            }
+            return
+        }
         if (texture == 0) {
             val pixels = ByteBuffer.allocateDirect(585 * 1040 * 4)
             for (target in 0..1) {
@@ -45,6 +69,8 @@ internal class Aces2Gl {
     }
 
     fun close() {
+        if (ntrl != 0) GL.glDeleteTextures(1, intArrayOf(ntrl), 0)
+        ntrl = 0
         if (texture != 0) GL.glDeleteTextures(1, intArrayOf(texture), 0)
         texture = 0
     }

@@ -278,3 +278,15 @@ internal class MergeInputs(
         returnCameraBuffers()
     }
 }
+
+/** Match the active storage, without relabelling a packed capture as a RAW16 sensor. */
+internal fun RawImageView.canScoreRaw16(w: Int, h: Int, capturedFormat: Int, stored: Boolean): Boolean {
+    val raw16 = android.graphics.ImageFormat.RAW_SENSOR
+    val pixels = buffer ?: return false
+    if (format != raw16 || pixelStride != 2 || planeCount != 1 || width != w || height != h ||
+        w < 4 || h < 4 || rowStride % 2 != 0 || rowStride < 2L * w ||
+        !pixels.isDirect || pixels.position() != 0 ||
+        pixels.limit() < (h - 1L) * rowStride + 2L * w) return false
+    return capturedFormat == raw16 || (stored && !fileBacked && rowStride.toLong() == 2L * w &&
+        PackedRawFormat.ofInt(capturedFormat) != null)
+}

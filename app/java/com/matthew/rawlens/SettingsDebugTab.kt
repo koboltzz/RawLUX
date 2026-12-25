@@ -67,6 +67,7 @@ internal fun MainActivity.showDebugSettings(p: SettingsPage) {
         rawZslSettingsStatus = null
         sidecarSettingsStatus = null
         content.removeAllViews()
+        LuxLensMeasurements.addControls(p)
         content.addView(sectionTitle("Camera diagnostics"))
         content.addView(p.kit.sectionDesc("Choose one overlay at a time. Enabling an overlay turns the other one off."))
         // The two debug overlays stack on the same corner: enabling one
@@ -119,11 +120,55 @@ internal fun MainActivity.showDebugSettings(p: SettingsPage) {
                 }
             }
         })
+        previewPower.addControls(p)
+        val luxPrefs = LkrTuning.prefs(this@showDebugSettings)
+        content.addView(sectionTitle("Experimental photo tools"))
+        val gyroPrefs = LkrTuning.prefs(this)
+        val gyroRow = LuxSwitchRow(p.kit, "Gyro-assisted sharpness",
+            "Unfinished. Off by default. LK-R checks gyro readings against image detail when selecting frames. Results vary and a sharper frame may be missed. Requires synchronized sensor timing.",
+            gyroPrefs.getBoolean(LuxGyro.KEY,false)) {
+            gyroPrefs.edit().putBoolean(LuxGyro.KEY,it).apply()
+            controllerIfReady?.refreshGyroRate()
+        }
+        if (getSystemService(android.hardware.SensorManager::class.java)?.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) == null)
+            gyroRow.disabledBecause("No gyroscope is available. LK-R uses image sharpness alone.")
+        else if (controllerIfReady?.gyroClockAvailable() == false)
+            gyroRow.disabledBecause("This lens does not report synchronized camera timestamps. LK-R uses image sharpness alone. Your choice is kept for supported lenses.")
+        content.addView(gyroRow.view)
+        p.content.addView(p.kit.luxSwitch("Motion deblur",
+            "Unfinished. Off by default. LK-R can miss motion or leave ghost images. The correction targets JPEGs. In Program Mode with Auto Highlight and 7+ frames, one short exposure may replace a normal frame in good light, also affecting the merged DNG.",
+            luxPrefs.getBoolean(LuxMotion.KEY,false)) { enabled ->
+            luxPrefs.edit().putBoolean(LuxMotion.KEY,enabled).apply()
+        })
+        content.addView(sectionTitle("RAW and JPEG protection"))
+        val colorCheck = LuxSwitchRow(p.kit, "0 EV color check",
+            "At ISO 3200 and above, checks shadow colours against matching 0 EV frames. Requires Adaptive RAW protection and Directional chroma denoise.",
+            luxPrefs.getBoolean(LuxColorReference.KEY,true)) { enabled ->
+            luxPrefs.edit().putBoolean(LuxColorReference.KEY,enabled).apply()
+        }
+        fun refreshColor(adaptive: Boolean) {
+            val directional = luxPrefs.getBoolean(LuxJpeg.DIRECTIONAL,false)
+            colorCheck.disabledBecause(when {
+                !adaptive && !directional -> "Turn on Adaptive RAW protection here and Directional chroma denoise in JPEG finishing to restore your saved choice."
+                !adaptive -> "Turn on Adaptive RAW protection above to restore your saved choice."
+                !directional -> "Turn on Directional chroma denoise in JPEG options → JPEG finishing to restore your saved choice."
+                else -> null
+            })
+        }
+        val adaptive = luxPrefs.getBoolean(LuxColorReference.ADAPTIVE,true)
+        p.content.addView(p.kit.luxSwitch("Adaptive RAW protection",
+            "Uses matching frames to guide denoise, highlight protection and edge sharpening in new LK-R JPEGs. Turning it off also pauses the 0 EV color check. No extra exposures.",
+            adaptive) { enabled ->
+            luxPrefs.edit().putBoolean(LuxColorReference.ADAPTIVE,enabled).apply()
+            refreshColor(enabled)
+        })
+        refreshColor(adaptive)
+        content.addView(colorCheck.view)
         content.addView(sectionTitle("App log"))
         content.addView(SettingsSwitch(this).apply {
             text = "Save app logs"
             setTextColor(getColor(R.color.text_primary))
-            isChecked = lensPreferences().getBoolean(KEY_LOGCAT_FILE, true)
+            isChecked = lensPreferences().getBoolean(KEY_LOGCAT_FILE, false)
             setOnCheckedChangeListener { _, enabled ->
                 lensPreferences().edit().putBoolean(KEY_LOGCAT_FILE, enabled).apply()
                 if (enabled) LogcatFileWriter.start(this@showDebugSettings)

@@ -28,6 +28,10 @@ struct RawFrame {
 };
 
 struct FullParams {
+  // Optional per-shot JPEG guard. No dependency of the reconstruction on this output.
+  void* lux_reference = nullptr;
+  size_t lux_capacity = 0;
+  bool lux_diagnostics = false;  // Profile the guide only on explicit opt-in.
   int s = 1;               // output scale (1 or 2)
   // LR tile edge incl. overlap (even); 0 = auto: 416 at 1x, 320 at 2x (with overlap 16: 1x 88 tiles 12.1-12.3 s). Mali-G615 (2026-11-20, day burst,
   // 8 frames): 512 -> 384 at 1x 14.4 -> 13.6 s, 512 -> 320 at 2x zoom 15.4 -> 11.4 s; 768 / 1024 were
@@ -109,6 +113,9 @@ struct FullParams {
 };
 
 struct FullStats {
+  size_t tile_rescues = 0, range_rescues = 0;
+  int moved_windows = 0, clipped_windows = 0;
+  int scene_cells = 0, scene_seams = 0, scene_pixels = 0, scene_bias = 0;
   int tiles = 0;
   float lfc_ms = 0, lfc_wu = 0, lfc_wv = 0;   // low-frequency colour pass: time, mean Wiener weight U / V
   float sigma = 0, a = 0, b = 0;

@@ -88,6 +88,7 @@ class LinearRgbDngSaver(private val context: Context) {
             } ?: throw IOException("Could not open Linear RGB DNG output stream")
             output.use(writeTo)
             values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            LuxPublish.pending("dng",uri)
             if (resolver.update(uri, values, null, null) != 1) throw IOException("Could not publish Linear RGB DNG")
             Log.i(LOG_TAG, "Linear RGB prime DNG saved=$displayName")
             return displayName

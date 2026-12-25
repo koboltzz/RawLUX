@@ -110,6 +110,7 @@ class JxlSaver(private val context: Context) {
 
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            LuxPublish.pending("photo",uri)
             if (resolver.update(uri, values, null, null) != 1) {
                 throw IOException("Could not publish pending JXL media entry")
             }

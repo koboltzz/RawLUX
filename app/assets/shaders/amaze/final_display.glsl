@@ -95,6 +95,7 @@ highp vec4 shade_pixel(ivec2 o) {
     highp mat3 outputMatrix = u_display_p3 != 0 ? REC2020_TO_DISPLAY_P3 : REC2020_TO_SRGB;
     highp vec3 outputLinear;
     if (u_basic == 3) outputLinear = aces2_output(tl_aces_pre(balancedAcescg), u_display_p3);
+    else if (u_basic == 5) outputLinear = lux_ntrl(tl_aces_pre(balancedAcescg), u_display_p3);
     else if (u_basic == 4) outputLinear = odrt(balancedRec2020, u_display_p3);
     else if (u_basic == 2) outputLinear = outputMatrix * dt_sigmoid(balancedRec2020);
     else outputLinear = compress_output_gamut(outputMatrix * agx_base(balancedAcescg));

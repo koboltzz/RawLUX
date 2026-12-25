@@ -114,6 +114,19 @@ class FocusMeteringOverlay @JvmOverloads constructor(
         }
     }
 
+    /** Reproject a retained tap without issuing another AF or AE request.
+     * A target outside a tighter crop stays outside until the user zooms back. */
+    internal fun reprojectZoom(ratio: Float) {
+        faceBoxes = emptyList() // the next callback supplies projected boxes
+        if (targetsVisible && width > 0 && height > 0) {
+            for (p in listOf(afPoint, aePoint)) {
+                p.x = LuxPreviewAxis.zoom(p.x, width, ratio)
+                p.y = LuxPreviewAxis.zoom(p.y, height, ratio)
+            }
+        }
+        invalidate()
+    }
+
     fun clearTargets() {
         targetsVisible = false
         aeTargetVisible = false

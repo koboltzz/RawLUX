@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // X9U, 2026-12-22. Match 2.4.67: absent HDR preference = off. The legacy
-// denoiser flags are retired. See the original tests in the RawLens 2.4.67 source tree.
+// denoiser flags are retired. Original tests are preserved in validation/.
 class MfsrSettingsTest {
     @Test fun mfsrLabUsesIndependentDetailAndFlatDenoiseByDefault() {
         assertEquals(1f, MfsrTuning.Entry.INDEPENDENT_WIDTHS.defaultValue(), 0f)

@@ -15,6 +15,8 @@ import java.io.IOException
 
 /** Pending-MediaStore JPEG writer. Every failure deletes its unpublished entry. */
 class JpegSaver(private val context: Context) {
+    private var times: LuxStages? = null
+    internal constructor(context: Context, times: LuxStages?): this(context) { this.times = times }
     @Throws(IOException::class)
     /**
      * @param result retained for source compatibility; capture facts come from the frozen snapshot.
@@ -29,16 +31,29 @@ class JpegSaver(private val context: Context) {
              sourceCamera: Pair<String?, String?>? = null,
              onPublished: ((android.net.Uri) -> Unit)? = null,
              monochromeMode: MonoMode? = null,
-             finishing: LuxJpeg = LuxJpeg.read(context), recordLkr: Boolean = false, burstFrames: Int? = null): String {
-        val startedAt = SystemClock.elapsedRealtime()
+             finishing: LuxJpeg = LuxJpeg.read(context), recordLkr: Boolean = false, burstFrames: Int? = null, bracketed: Boolean = false,
+             colorReference: LuxColorReference? = null): String {
+        val session = times
+        val measure = session != null
+        val startedAt = if (measure) SystemClock.elapsedRealtime() else 0L
         val bitmap = developed.bitmap
         // Single finishing point for SDR and the base layer of Ultra HDR. This happens
         // before any fallback encoder, so retrying the encoding never filters twice.
-        val applied = finishing.applyTo(context, bitmap, metadata.sensitivityIso, liveLkr = recordLkr)
-        if (recordLkr) {
+        val applied = try {
+            finishing.applyTo(context, bitmap, metadata.sensitivityIso, liveLkr = recordLkr, reference = colorReference, times = times)
+        } finally { colorReference?.finish() } + (if (measure && colorReference != null) " · " + colorReference.report() else "")
+        // The narrow and wide guards run once on this shot before either encoder.
+        val lightStart = if (measure) SystemClock.elapsedRealtime() else 0L
+        val lightInfo = if (measure) LuxLightGuard.run(recordLkr, bracketed) { X9uResidual.recoverLightColour(bitmap) }
+            else {
+                if (recordLkr && bracketed) X9uResidual.recoverLightColour(bitmap)
+                ""
+            }
+        times?.lightMs = SystemClock.elapsedRealtime() - lightStart
+        if (recordLkr && session != null) LuxLensMeasurements.publish(LkrTuning.prefs(context), session) {
             val history = context.getSharedPreferences(X9uBurst.RECEIPT_STORE, Context.MODE_PRIVATE)
             history.edit().putString("last", history.getString("last","").orEmpty() +
-                "\nJPEG finishing · " + applied).apply()
+                "\nJPEG finishing · " + applied + "\n" + lightInfo).apply()
         }
         RawLuxProgress.stage(95)
         val displayName = CaptureFileNames.withLutName(
@@ -56,7 +71,7 @@ class JpegSaver(private val context: Context) {
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IOException("Could not create pending JPEG media entry")
-        val insertedAt = SystemClock.elapsedRealtime()
+        val insertedAt = if (measure) SystemClock.elapsedRealtime() else 0L
         try {
             var ultraHdrEncoded = false
             if (developed.settings.ultraHdr) {
@@ -88,7 +103,7 @@ class JpegSaver(private val context: Context) {
                     NativeJpegEncoder.encode(bitmap, descriptor, developed.settings)
                 } ?: throw IOException("Could not open native JPEG output descriptor")
             }
-            val encodedAt = SystemClock.elapsedRealtime()
+            val encodedAt = if (measure) SystemClock.elapsedRealtime() else 0L
 
             resolver.openFileDescriptor(uri, "rw")?.use { descriptor ->
                 ExifInterface(descriptor.fileDescriptor).apply {
@@ -117,8 +132,9 @@ class JpegSaver(private val context: Context) {
                         ExifInterface.TAG_IMAGE_DESCRIPTION,
                         jpegImageDescription(
                             developed.settings, typeSuffix, description, metadata,
-                            bitmap.width, bitmap.height, ultraHdrEncoded, encodedAt - insertedAt, monochromeMode
-                        ) + "\nRawLUX R1.0 JPEG finishing: " + applied.replace(" · ", ", ")
+                            bitmap.width, bitmap.height, ultraHdrEncoded, if (measure) encodedAt - insertedAt else null, monochromeMode
+                        ) + if (!measure) "" else "\nRawLUX ${BuildConfig.VERSION_NAME} JPEG finishing: " + applied.replace(" · ", ", ") +
+                            (if (lightInfo.isEmpty()) "" else "\n$lightInfo")
                     )
                     // A missing fix writes no GPS tags at all: an absent geotag
                     // is truthful, a stale or zeroed one is not.
@@ -126,15 +142,16 @@ class JpegSaver(private val context: Context) {
                     saveAttributes()
                 }
             } ?: throw IOException("Could not reopen JPEG for EXIF metadata")
-            val exifAt = SystemClock.elapsedRealtime()
+            val exifAt = if (measure) SystemClock.elapsedRealtime() else 0L
 
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            LuxPublish.pending("photo",uri)
             if (resolver.update(uri, values, null, null) != 1) {
                 throw IOException("Could not publish pending JPEG media entry")
             }
-            val publishedAt = SystemClock.elapsedRealtime()
-            Log.i(
+            val publishedAt = if (measure) SystemClock.elapsedRealtime() else 0L
+            if (measure) Log.i(
                 LOG_TAG,
                 "JPEG save ${bitmap.width}x${bitmap.height} q=${developed.settings.jpegQuality} " +
                     "subsampling=${developed.settings.chromaSubsampling.label} " +

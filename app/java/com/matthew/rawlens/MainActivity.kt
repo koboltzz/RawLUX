@@ -137,6 +137,7 @@ class MainActivity : Activity() {
     /** The open Settings screen, if any; reopening replaces it instead of stacking. */
     internal var settingsDialog: android.app.Dialog? = null
     internal var gridEnabled = true
+    private var compositionGuide = CompositionGuide.THIRDS
     internal var histogramEnabled = true
     internal var levelEnabled = false
     internal lateinit var levelOverlay: LevelOverlayView
@@ -184,6 +185,7 @@ class MainActivity : Activity() {
     private var vfFrameH = 0
     private var vfFrameRot = 0
     private var deviceOrientationDegrees = 0
+    internal val luxMenus = linkedSetOf<LuxMenuLayout>()
     internal var controlRotationDegrees = 0f
     // RAW Video mode (orthogonal to the stills CaptureExposureMode enums so no
     // stills state machine is touched): the stills controller keeps framing
@@ -216,6 +218,7 @@ class MainActivity : Activity() {
     private var folderPickerForVideo = false
     internal var recordingFolderSettingsStatus: TextView? = null
     /** Settings JSON awaiting the export picker result; cleared once written or cancelled. */
+    internal val previousRelease by lazy { LuxMigrationUi(this) }
     internal val settingsTransfer =
         SettingsTransfer(this, SETTINGS_EXPORT_REQUEST, SETTINGS_IMPORT_REQUEST) { setStatus(it) }
     internal val lensProfilesTransfer =
@@ -262,10 +265,50 @@ class MainActivity : Activity() {
         photoCaptureFeedback = PhotoCaptureFeedback(this)
         bindViewsAndOverlays()
         createController(dngInfo, sensorInfo, viewfinder, shutter)
-        controller.onLuxAutoHighlights = {
-            runOnUiThread { if (activityResumed && !isVideoMode) showLuxMessage() }
+        controller.onLuxAutoHighlights = { text ->
+            runOnUiThread {
+                if (activityResumed && !isVideoMode) {
+                    if (!shakeShown) showLuxMessage(text)
+                    highlightText = text
+                }
+            }
         }
-        controller.onPhotoCaptureAccepted = {
+        controller.onLuxShakeCapture = { active ->
+            runOnUiThread { updateShakeCapture(active) }
+        }
+        controller.onLuxRejections = { used,total ->
+            runOnUiThread {
+                if (activityResumed && !isVideoMode)
+                    pendingSelection = "LK-R · $used/$total used · ${total-used} rejected"
+            }
+        }
+        controller.onLuxBurstProgress = { received,total ->
+            runOnUiThread {
+                if (activityResumed && !isVideoMode && total > 0) burstRing.progress(shutter,received,total)
+                else burstRing.clear()
+            }
+        }
+        controller.onLuxBurstEnd = { received,total ->
+            runOnUiThread {
+                if (activityResumed && !isVideoMode) {
+                    if (received == total) pulseComplete(shutter)
+                    else {
+                        burstRing.clear()
+                        pendingSelection = "LK-R · $received/$total captured"
+                    }
+                }
+            }
+        }
+        controller.onLensHandoff = {
+            runOnUiThread {
+                if (!isDestroyed && !isVideoMode) {
+                    lensHandoff.begin(android.os.SystemClock.uptimeMillis())
+                    shutter.removeCallbacks(endLensGrace)
+                    shutter.postDelayed(endLensGrace, LuxLensHandoff.GRACE_MS)
+                }
+            }
+        }
+        controller.onPhotoCaptureAccepted = { alreadyVibrated ->
             runOnUiThread {
                 if (activityResumed && !isVideoMode) {
                     clearLuxMessage()
@@ -273,7 +316,7 @@ class MainActivity : Activity() {
                     photoCaptureFeedback?.play(
                         shutter,
                         preferences.getBoolean(KEY_SHUTTER_SOUND, true),
-                        preferences.getBoolean(KEY_SHUTTER_HAPTICS, true),
+                        !alreadyVibrated && preferences.getBoolean(KEY_SHUTTER_HAPTICS, true),
                         preferences.getInt(KEY_SHUTTER_HAPTICS_STRENGTH, DEFAULT_SHUTTER_HAPTICS_STRENGTH)
                     )
                 }
@@ -286,16 +329,27 @@ class MainActivity : Activity() {
         finishStartup()
     }
 
+    internal fun updatePerformanceDiagnostics(enabled: Boolean) {
+        MemoryLeakDiagnostics.configure(enabled)
+        if (enabled) {
+            DeviceImpactProbe.install(this)
+            DeviceImpactProbe.startHeartbeat()
+            if (activityResumed) DeviceImpactProbe.startFrameTracking(window)
+        } else {
+            DeviceImpactProbe.uninstall()
+        }
+    }
+
     /** onCreate stage: Logcat, crash/Vulkan notices, wake lock, and the saved capture/merge mode migration. */
     private fun restoreLaunchState() {
+        LuxLensMeasurements.adoptPreviousChoice(LkrTuning.prefs(this),
+            getSharedPreferences(X9uBurst.RECEIPT_STORE, android.content.Context.MODE_PRIVATE))
         // App logcat streams to a session file from the first line of every
         // launch (no permission needed); the crash handler below flushes the
         // fatal trace before the process dies, so the file survives crashes.
-        if (lensPreferences().getBoolean(KEY_LOGCAT_FILE, true)) LogcatFileWriter.start(this)
-        MemoryLeakDiagnostics.startPeriodic()
+        if (lensPreferences().getBoolean(KEY_LOGCAT_FILE, false)) LogcatFileWriter.start(this)
+        updatePerformanceDiagnostics(LuxLensMeasurements.enabled(LkrTuning.prefs(this)))
         MemoryLeakDiagnostics.sampleAsync("activity-created")
-        DeviceImpactProbe.install(this)
-        DeviceImpactProbe.startHeartbeat()
         offerCrashedLogIfAny()
         // Older devices that fail the Vulkan gate keep working (CPU
         // viewfinder, DNG stills) but deserve an explanation, not a
@@ -388,6 +442,9 @@ class MainActivity : Activity() {
         vendorKeyStore = VendorKeyStore(this)
         gpsProvider = GpsLocationProvider(this)
         manualPanel = findViewById(R.id.manualControlPanel)
+        manualPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            positionQuickPanel()
+        }
         manualSlider = findViewById(R.id.manualControlSlider)
         manualAuto = findViewById(R.id.manualAutoButton)
         manualLimits = findViewById(R.id.manualLimitsButton)
@@ -425,6 +482,12 @@ class MainActivity : Activity() {
         // Only the visible engine applies (the hidden one sends nothing, but
         // the guard makes a route-switch race harmless).
         val rawVfView = findViewById<RawViewfinder>(R.id.rawViewfinder)
+        refreshSteadyPreview()
+        rawExposureOverlay.liveCover = {
+            if (rawVfView != null && rawVfView.displayedWindow != LuxWindow.FULL && !isVideoMode)
+                RectF(vfContentRectFor(rawExposureOverlay.width,rawExposureOverlay.height))
+            else null
+        }
         val bguVfView = findViewById<BguViewfinder>(R.id.bguViewfinder)
         rawVfView?.onContentRectChanged = { geo -> onVfContentGeometry(rawVfView, geo) }
         bguVfView?.onContentRectChanged = { geo -> onVfContentGeometry(bguVfView, geo) }
@@ -469,6 +532,7 @@ class MainActivity : Activity() {
         rawStatusGroup = findViewById(R.id.rawStatusGroup)
         refreshCaptureFormatControl()
         gridEnabled = lensPreferences().getBoolean(KEY_GRID, true)
+        compositionGuide = CompositionGuide.fromPreference(lensPreferences().getString(KEY_GUIDE, null))
         histogramEnabled = lensPreferences().getBoolean(KEY_HISTOGRAM, true)
         levelEnabled = lensPreferences().getBoolean(KEY_LEVEL, false)
         focusPeakingEnabled = lensPreferences().getBoolean(KEY_FOCUS_PEAKING, true)
@@ -483,6 +547,7 @@ class MainActivity : Activity() {
             findViewById<android.view.SurfaceView>(R.id.rawViewfinder),
             findViewById<android.view.SurfaceView>(R.id.viewfinder)
         )
+        focusPeakingOverlay.rawPreview = rawVfView
         focusPeakingOverlay.previewSource = {
             focusPreviewSources.firstOrNull { it.isShown && it.holder.surface.isValid }
         }
@@ -494,6 +559,7 @@ class MainActivity : Activity() {
             lensPreferences().getInt(KEY_AE_METERING_MODE, AeMeteringMode.AUTO.preferenceValue)
         )
         guideOverlay.gridEnabled = gridEnabled
+        guideOverlay.guide = compositionGuide
         levelTracker = LevelTracker(this) { state ->
             runOnUiThread {
                 if (levelEnabled && ::levelOverlay.isInitialized) {
@@ -572,17 +638,22 @@ class MainActivity : Activity() {
                 }
             },
             { enabled ->
+                val acceptsRetap = ::controller.isInitialized && controller.canAcceptRetap()
                 runOnUiThread {
                     // Video transport owns the shutter while rolling: the
                     // stills session is stopped by design, so its disabled
                     // state must never grey out (and deactivate) the record
                     // toggle — a greyed shutter during a take means STOP IS
                     // UNREACHABLE.
-                    val effective = enabled || isVideoMode
+                    // Even while output controls are locked, a forward LK-R burst
+                    // can accept one follow-up press at the next safe frame boundary.
+                    val effective = enabled || isVideoMode || acceptsRetap ||
+                        (::controller.isInitialized && controller.canAcceptRetap())
                     shutter.isEnabled = effective
-                    shutter.alpha = if (effective) 1f else 0.45f
-                    rawStatusGroup.isEnabled = enabled
-                    rawStatusGroup.alpha = if (enabled) 1f else 0.6f
+                    shutter.alpha = lensHandoff.alpha(effective,android.os.SystemClock.uptimeMillis())
+                    val formatAvailable = !isVideoMode && ::controller.isInitialized && controller.canChooseNextFormat()
+                    rawStatusGroup.isEnabled = formatAvailable
+                    rawStatusGroup.alpha = if (formatAvailable) 1f else 0.6f
                 }
             },
             { iso, shutterSpeed, wb, focus, ev, _, flash, flashEnabled ->
@@ -928,6 +999,11 @@ class MainActivity : Activity() {
             lensPreferences().edit().putBoolean(KEY_GRID, gridEnabled).apply()
             updateQuickControls()
         }
+        gridQuick.setOnLongClickListener { tile ->
+            tile.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            chooseCompositionGuide()
+            true
+        }
         histogramQuick.setOnClickListener {
             // Tap toggles the selected graph on/off; the mode is untouched.
             val next = ScopeUiState(histogramEnabled, scopeMode).onTap()
@@ -972,19 +1048,10 @@ class MainActivity : Activity() {
                 if (mfsrSettings.isOn(MfsrEngine.LKR)) cycleLkrHdr()
                 else setStatus("EV bracketing needs LK-R")
             }
-            setOnLongClickListener {
-                if (!mfsrSettings.isOn(MfsrEngine.LKR)) setStatus("EV bracketing needs LK-R")
-                else if (captureExposureMode == CaptureExposureMode.SHUTTER_PRIORITY ||
-                    captureExposureMode == CaptureExposureMode.MANUAL) setStatus("FIXED EXPOSURE • NO BRACKET")
-                else {
-                    val frames = mfsrSettings.activeFrameCount(lensPreferences().getInt(
-                        KEY_RAW_ZSL_FRAME_COUNT, DEFAULT_RAW_ZSL_FRAME_COUNT))
-                    chooseLucidHdr(mfsrSettings.lkrHdr, frames) { picked ->
-                        if (applyMfsrSettings(mfsrSettings.copy(lkrHdr = picked))) {
-                            setStatus("EV • " + LucidHdrText.of(picked, frames).line)
-                        }
-                    }
-                }
+            setOnLongClickListener { tile ->
+                tile.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                hideQuickControls()
+                showSettings(SETTINGS_EXPOSURE_TAB)
                 true
             }
         }
@@ -1354,6 +1421,10 @@ class MainActivity : Activity() {
             lensProfilesTransfer.onImportResult(resultCode, data)
             return
         }
+        if (requestCode == LuxMigrationUi.PICK_PREVIOUS) {
+            if (resultCode == RESULT_OK) data?.data?.let { previousRelease.fromFile(it) }
+            return
+        }
         if (requestCode == SETTINGS_EXPORT_REQUEST) {
             settingsTransfer.onExportResult(resultCode, data)
             return
@@ -1431,10 +1502,51 @@ class MainActivity : Activity() {
         }
     }
 
+    internal val previewPower = LuxPreviewPower(this)
+    private val previewRecovery = LuxPreviewRecovery()
+    private var retryPreviewButton: Button? = null
+
+    private fun checkPreview() {
+        if (!::controller.isInitialized) return
+        val allowed = activityResumed && !isFinishing && !isDestroyed && hasWindowFocus() &&
+            !isVideoMode && !videoRecording && videoRecorder == null && encodedVideoRecorder == null &&
+            settingsDialog == null && cameraViewportReady && pendingPauseStops == 0 &&
+            countdownRunnable == null && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        controller.previewRecoveryAllowed = allowed
+        val eligible = allowed && controller.canRecoverPreview()
+        val action = previewRecovery.poll(android.os.SystemClock.elapsedRealtime(), eligible,
+            eligible && controller.vfSnapshot()?.starved == true)
+        if (action == LuxPreviewRecovery.Action.REOPEN) controller.recoverBlackViewfinder(false)
+        if (action != LuxPreviewRecovery.Action.RETRY) {
+            retryPreviewButton?.visibility = View.GONE
+            return
+        }
+        if (retryPreviewButton == null) {
+            val button = Button(this).apply {
+                text = "Retry camera"
+                isAllCaps = false
+                setTextColor(Color.rgb(38,28,15))
+                backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(226,194,145))
+                setPadding(dp(20),dp(10),dp(20),dp(10))
+                setOnClickListener {
+                    visibility = View.GONE
+                    previewRecovery.manual(android.os.SystemClock.elapsedRealtime())
+                    controller.recoverBlackViewfinder(true)
+                }
+            }
+            retryPreviewButton = button
+            addContentView(button, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        }
+        retryPreviewButton?.visibility = View.VISIBLE
+    }
+
     private val progressTick = object : Runnable {
         override fun run() {
             if (!activityResumed || !::status.isInitialized) return
             renderLuxProgress()
+            checkPreview()
+            updateLuxNotices()
             status.postDelayed(this, 320L)
         }
     }
@@ -1444,13 +1556,31 @@ class MainActivity : Activity() {
         val progress = RawLuxProgress.read()
         line.visibility = if (progress != null) View.VISIBLE else View.GONE
         if (progress != null) {
-            if (line.text.toString() != progress.compact) {
+            if (line.text.toString() != progress.compact || line.contentDescription != progress.detail) {
                 line.text = progress.compact
                 line.contentDescription = progress.detail
             }
         }
         status.visibility = if (progress?.hideStatus(status.text.toString()) == true)
             View.GONE else View.VISIBLE
+    }
+
+    override fun onNewIntent(next: Intent) {
+        super.onNewIntent(next)
+        setIntent(next)
+        if (activityResumed) openRequestedBackup()
+    }
+
+    private fun openRequestedBackup(): Boolean {
+        if (intent?.action != LuxMigration.OPEN_BACKUP) return false
+        intent.action = null
+        if (!videoRecording && !previewPower.running && !isFinishing && !isDestroyed) {
+            showSettings(initialTab = 0, openBackup = true)
+        } else {
+            android.widget.Toast.makeText(this, "Open Settings → General → Backup & restore when finished.",
+                android.widget.Toast.LENGTH_LONG).show()
+        }
+        return true
     }
 
     override fun onResume() {
@@ -1460,6 +1590,7 @@ class MainActivity : Activity() {
         // time we come back so first install is fullscreen without a restart.
         ImmersiveMode.apply(window)
         activityResumed = true
+        if (!openRequestedBackup()) previousRelease.onFocus()
         if (::status.isInitialized) {
             status.removeCallbacks(progressTick)
             progressTick.run()
@@ -1467,7 +1598,7 @@ class MainActivity : Activity() {
         if (::lastCapture.isInitialized) lastCapture.start()
         MemoryLeakDiagnostics.sampleAsync("activity-resumed")
         DeviceImpactProbe.setForeground(true)
-        DeviceImpactProbe.startFrameTracking(window)
+        updatePerformanceDiagnostics(LuxLensMeasurements.enabled(LkrTuning.prefs(this)))
         startCameraWhenReady()
         if (gpsEnabled()) gpsProvider?.start()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
@@ -1482,7 +1613,10 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         // AlertDialogs (lens discovery, errors) clear immersive flags when
         // they take focus; restore fullscreen when focus comes back.
-        if (hasFocus) ImmersiveMode.apply(window)
+        if (hasFocus) {
+            ImmersiveMode.apply(window)
+            if (!previewPower.onFocus()) previousRelease.onFocus()
+        }
     }
 
     /**
@@ -1494,6 +1628,7 @@ class MainActivity : Activity() {
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
             event.repeatCount == 0
         ) {
+            if (previewPower.running) { previewPower.stop(); return true }
             triggerCapture(findViewById(R.id.shutter), forceBurst = false)
             return true
         }
@@ -1530,11 +1665,66 @@ class MainActivity : Activity() {
         }
     }
 
+    internal fun applyLuxSaver(saver: Boolean = LkrTuning.prefs(this).getBoolean(X9uPolicy.SAVER, false)) {
+        findViewById<RawViewfinder>(R.id.rawViewfinder)?.setLuxSaver(saver, previewPower.running)
+        findViewById<BguViewfinder>(R.id.bguViewfinder)?.luxSaver = saver
+    }
+
     private fun applyPowerSave() {
+        applyLuxSaver()
         val saver = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
         findViewById<RawViewfinder>(R.id.rawViewfinder)?.setPowerSave(saver)
         findViewById<BguViewfinder>(R.id.bguViewfinder)?.setPowerSave(saver)
     }
+
+    private var pendingSelection: String? = null
+    private var messageUntil = 0L
+    private var shakeShown = false
+    private var shakeEnabled = LuxShakeNotice.DEFAULT
+    private var highlightText: String? = null
+    private val shakeNotice = LuxShakeNotice()
+
+    // A warning must fit inside the burst, even when Auto Highlight occupies
+    // the same line. Sample only between the start and end callbacks.
+    private val checkShake = object : Runnable {
+        override fun run() {
+            if (!activityResumed || !shakeEnabled || isVideoMode || !controller.previewRecoveryAllowed) return
+            val risk = controller.teleShakeRisk() ?: return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (shakeNotice.show(now,risk,true)) {
+                val restore = highlightText?.takeIf { now < messageUntil }
+                showLuxNotice("Camera shake · Hold steady",LuxShakeNotice.DISPLAY_MS)
+                shakeShown = true
+                highlightText = restore
+                return // at most one warning per burst
+            }
+            window.decorView.postDelayed(this,LuxShakeNotice.SAMPLE_MS)
+        }
+    }
+
+    internal fun updateShakeCapture(active:Boolean) {
+        window.decorView.removeCallbacks(checkShake)
+        shakeNotice.reset(keepCooldown = true)
+        if (!active && shakeShown) {
+            val restore = highlightText
+            clearLuxMessage()
+            if (restore != null && activityResumed && !isVideoMode && controller.previewRecoveryAllowed)
+                showLuxMessage(restore)
+        }
+        if (active && shakeEnabled && activityResumed && !isVideoMode)
+            window.decorView.postDelayed(checkShake,LuxShakeNotice.FIRST_MS)
+    }
+    private val luxHoldMs = 4200L
+    private fun updateLuxNotices() {
+        val now = android.os.SystemClock.uptimeMillis()
+        val free = now >= messageUntil + 260L
+        if (free && !isVideoMode && ::controller.isInitialized && controller.previewRecoveryAllowed) {
+            pendingSelection?.let { pendingSelection = null; showLuxMessage(it) }
+        }
+    }
+
+    private val burstRing by lazy { LuxShutterRing(window.decorView) }
+    private fun pulseComplete(shutter: View) = burstRing.complete(shutter)
 
     private val finishLuxMessage = Runnable {
         val message = findViewById<TextView>(R.id.luxAutoMessage) ?: return@Runnable
@@ -1543,6 +1733,9 @@ class MainActivity : Activity() {
     }
 
     private fun clearLuxMessage() {
+        highlightText = null
+        shakeShown = false
+        messageUntil = 0L
         val message = findViewById<TextView>(R.id.luxAutoMessage) ?: return
         message.removeCallbacks(finishLuxMessage)
         message.animate().cancel()
@@ -1551,29 +1744,29 @@ class MainActivity : Activity() {
         message.translationY = 0f
     }
 
-    private fun showLuxMessage() {
+    private fun showLuxMessage(text: String) = showLuxNotice(text,luxHoldMs)
+    private fun showLuxNotice(text: String, hold:Long) {
         clearLuxMessage()
         val message = findViewById<TextView>(R.id.luxAutoMessage) ?: return
-        val strip = findViewById<View>(R.id.exposureControls)
-        val ring = findViewById<View>(R.id.shutter).parent as View
-        if (!ring.isShown || !strip.isShown || message.height <= 0) return
-        val loc = IntArray(2)
-        fun top(v: View): Int { v.getLocationInWindow(loc); return loc[1] }
-        val from = top(strip) + strip.height
-        val to = top(ring)
-        if (to <= from) return
-        val scale = minOf(1f,(to - from).toFloat() / message.height)
-        message.scaleX = scale
-        message.scaleY = scale
-        message.translationY = (from + to - message.height) / 2f - top(message)
+        message.text = text
+        findViewById<LuxNoticeLayout>(R.id.luxNoticeHost)?.turn(deviceOrientationDegrees)
+        message.requestLayout()
         message.visibility = View.VISIBLE
         message.animate().alpha(1f).setStartDelay(0).setDuration(140).start()
-        message.postDelayed(finishLuxMessage, 2200)
+        messageUntil = android.os.SystemClock.uptimeMillis() + hold
+        message.postDelayed(finishLuxMessage, hold)
     }
 
     override fun onPause() {
         activityResumed = false
+        previewPower.pause()
+        burstRing.clear()
+        updateShakeCapture(false)
+        if (::controller.isInitialized) controller.previewRecoveryAllowed = false
+        previewRecovery.poll(0L, false, false)
+        retryPreviewButton?.visibility = View.GONE
         clearLuxMessage()
+        pendingSelection = null
         if (::status.isInitialized) status.removeCallbacks(progressTick)
         recordingTools.stop()
         videoDebugRunnable?.let { videoDebugOverlay.removeCallbacks(it) }
@@ -1595,7 +1788,7 @@ class MainActivity : Activity() {
         pendingPauseStops++
         controller.stopAfterPause {
             pendingPauseStops--
-            if (!activityResumed && !isDestroyed) DeviceImpactProbe.auditBackground(citizenshipExtra())
+            if (MemoryLeakDiagnostics.collecting && !activityResumed && !isDestroyed) DeviceImpactProbe.auditBackground(citizenshipExtra())
             startCameraWhenReady()
         }
         // PSS sample off-thread (jank); the report itself is counter-only and UI-safe.
@@ -1613,6 +1806,7 @@ class MainActivity : Activity() {
     }.getOrDefault("camera=? gps=?")
 
     override fun onDestroy() {
+        findViewById<View>(R.id.shutter)?.removeCallbacks(endLensGrace)
         photoCaptureFeedback?.close()
         photoCaptureFeedback = null
         recordingTools.close()
@@ -1640,9 +1834,9 @@ class MainActivity : Activity() {
         MemoryLeakDiagnostics.stopPeriodic()
         MemoryLeakDiagnostics.dumpReport()
         MemoryLeakDiagnostics.sample("activity-destroyed")
-        DeviceImpactProbe.auditShutdown(citizenshipExtra())
+        if (MemoryLeakDiagnostics.collecting) DeviceImpactProbe.auditShutdown(citizenshipExtra())
         DeviceImpactProbe.auditStorage(this)
-        DeviceImpactProbe.stopHeartbeat()
+        DeviceImpactProbe.uninstall()
         super.onDestroy()
     }
 
@@ -1758,6 +1952,7 @@ class MainActivity : Activity() {
             marginStart = dp(16)
             marginEnd = dp(16)
             bottomMargin = panelHeight + dp(8)
+            topMargin = if (topBar.visibility == View.VISIBLE) topBar.height + dp(8) else dp(8)
         })
         quickPanel.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1791,11 +1986,13 @@ class MainActivity : Activity() {
         if (::meteringOverlay.isInitialized) meteringOverlay.panelGestureOrientationDegrees = degrees
         if (::controller.isInitialized) controller.onDeviceOrientationChanged(degrees)
 
-        // Keep a single portrait activity/camera session.  Every foreground control rotates
-        // around its own center, while its position and touch target remain stable.
+        // Keep a single sensor surface. Rotate sheets and horizontal sliders as
+        // units while preserving the physical locations of the capture controls.
         val desired = -degrees.toFloat()
         val delta = ((desired - controlRotationDegrees + 540f) % 360f) - 180f
         controlRotationDegrees += delta
+        luxMenus.forEach { it.turn(controlRotationDegrees.toInt()) }
+        findViewById<LuxNoticeLayout>(R.id.luxNoticeHost)?.turn(degrees)
         rotatingControls().forEach { view ->
             if (view is RotatingContent) {
                 view.contentRotation = controlRotationDegrees
@@ -1835,8 +2032,8 @@ class MainActivity : Activity() {
     }
 
     internal fun positionQuickPanel() {
-        if (!::quickPanel.isInitialized || quickPanel.width == 0) return
-        QuickPanelLayout.place(quickPanel, controlRotationDegrees)
+        if (::quickPanel.isInitialized) QuickPanelLayout.place(quickPanel, controlRotationDegrees)
+        if (::manualPanel.isInitialized) QuickPanelLayout.place(manualPanel, controlRotationDegrees, true)
     }
 
     /** Keep diagnostics and the scope clear of the top controls and capture panel. */
@@ -1944,7 +2141,8 @@ class MainActivity : Activity() {
             else -> null
         }
         val floatingHeight = floatingPanel?.let {
-            it.height.takeIf { height -> height > 0 } ?: dp(if (it === manualPanel) 48 else 200)
+            (if (quarterTurn) it.width else it.height).takeIf { height -> height > 0 }
+                ?: dp(if (it === manualPanel) 48 else 200)
         } ?: 0
         val floatingBottomMargin = (floatingPanel?.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin
         val scopeAnchor = floatingBottomMargin?.plus(floatingHeight) ?: panelHeight
@@ -1996,17 +2194,13 @@ class MainActivity : Activity() {
         findViewById(R.id.shutterControl), findViewById(R.id.wbControl),
         findViewById(R.id.focusControl), findViewById(R.id.evControl),
         findViewById(R.id.afOnButton), findViewById(R.id.aeLockButton),
-        findViewById(R.id.focusMarkA), findViewById(R.id.focusMarkB),
-        findViewById(R.id.focusPullDuration), findViewById(R.id.recordingPreviewSleep),
+        findViewById(R.id.recordingPreviewSleep),
         // dngInfo/sensorInfo intentionally fixed: wide thin singleLine labels
         // cannot fit 90-degree canvas-rotated text in their bounds and would
         // clip to invisible. Keep horizontal so they stay visible in the top bar.
         // flashControl is GONE (torch lives on the top bar) so it never rotates.
         findViewById(R.id.galleryThumb),
-        findViewById(R.id.quickButton), findViewById(R.id.modeButton),
-        findViewById(R.id.manualLimitsButton),
-        findViewById(R.id.manualControlSlider),
-        findViewById(R.id.manualAutoButton)
+        findViewById(R.id.quickButton), findViewById(R.id.modeButton)
     )
 
     /** Debug overlays + scope rotate with the device; top/bottom status labels
@@ -2036,15 +2230,49 @@ class MainActivity : Activity() {
      * overflows it symmetrically (negative origin) on the cropped axis.
      * Full box until the first frame arrives.
      */
-    private fun vfContentRectFor(boxW: Int, boxH: Int): Rect {
+    private var previewScale = 1f
+
+    internal fun onPreviewZoomChanged() {
+        val box = findViewById<View>(R.id.viewfinder) ?: return
+        val ratio = box.scaleX / previewScale
+        previewScale = box.scaleX
+        if (::meteringOverlay.isInitialized) meteringOverlay.reprojectZoom(ratio)
+        // Drop in-flight PixelCopy results before another crop can show them.
+        if (::focusPeakingOverlay.isInitialized) focusPeakingOverlay.reprojectZoom(ratio)
+        syncOverlaysToBox(box)
+    }
+
+    internal fun refreshSteadyPreview() {
+        val prefs = lensPreferences()
+        val steady = !isVideoMode && prefs.getBoolean(LuxSteadyPreview.KEY, false)
+        shakeEnabled = steady && prefs.getBoolean(LuxShakeNotice.KEY,LuxShakeNotice.DEFAULT)
+        if (!shakeEnabled) updateShakeCapture(false)
+        findViewById<RawViewfinder>(R.id.rawViewfinder)?.steadyEnabled = steady
+    }
+
+    private fun vfContentRectFor(boxW: Int, boxH: Int, live: Boolean = true): Rect {
+        val raw = if (live) findViewById<RawViewfinder>(R.id.rawViewfinder) else null
+        val crop = if (raw != null && raw.isShown && raw.alpha > 0f) raw.displayedWindow else LuxWindow.FULL
+        fun project(x: Int, y: Int, w: Int, h: Int): Rect {
+            fun px(v: Int) = Math.round(LuxPreviewAxis.zoom(v.toFloat(), boxW, previewScale))
+            fun py(v: Int) = Math.round(LuxPreviewAxis.zoom(v.toFloat(), boxH, previewScale))
+            if (crop != LuxWindow.FULL) {
+                val width = w * previewScale * crop.scale
+                val height = h * previewScale * crop.scale
+                val left = LuxPreviewAxis.zoom(x+w*.5f, boxW, previewScale) - (.5f+crop.dx) * width
+                val top = LuxPreviewAxis.zoom(y+h*.5f, boxH, previewScale) - (.5f+crop.dy) * height
+                return Rect(Math.round(left),Math.round(top),Math.round(left+width),Math.round(top+height))
+            }
+            return Rect(px(x), py(y), px(x + w), py(y + h))
+        }
         if (vfFrameW > 0 && vfFrameH > 0 && boxW > 0 && boxH > 0) {
             try {
                 val f = VfAspectFit.fill(boxW, boxH, vfFrameW, vfFrameH, vfFrameRot)
-                return Rect(f[0], f[1], f[0] + f[2], f[1] + f[3])
+                return project(f[0], f[1], f[2], f[3])
             } catch (_: IllegalArgumentException) {
             }
         }
-        return Rect(0, 0, boxW.coerceAtLeast(0), boxH.coerceAtLeast(0))
+        return project(0, 0, boxW.coerceAtLeast(0), boxH.coerceAtLeast(0))
     }
 
     private fun setFrameLayoutIfChanged(view: View, params: FrameLayout.LayoutParams) {
@@ -2105,7 +2333,7 @@ class MainActivity : Activity() {
         if (::focusPeakingOverlay.isInitialized) {
             placeOverlayInContent(focusPeakingOverlay, box, full)
             focusPeakingOverlay.clipBounds = null
-            val cover = vfContentRectFor(box.width, box.height)
+            val cover = vfContentRectFor(box.width, box.height, live = false)
             focusPeakingOverlay.contentTransform = RectF(
                 cover.left.toFloat(), cover.top.toFloat(),
                 cover.right.toFloat(), cover.bottom.toFloat()
@@ -2113,7 +2341,7 @@ class MainActivity : Activity() {
         }
         if (::rawExposureOverlay.isInitialized) {
             placeOverlayInContent(rawExposureOverlay, box, full)
-            val cover = vfContentRectFor(box.width, box.height)
+            val cover = vfContentRectFor(box.width, box.height, live = false)
             rawExposureOverlay.contentTransform = RectF(cover.left.toFloat(), cover.top.toFloat(), cover.right.toFloat(), cover.bottom.toFloat())
         }
         if (::levelOverlay.isInitialized) placeOverlayInContent(levelOverlay, box, full)
@@ -2220,6 +2448,14 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private val lensHandoff = LuxLensHandoff()
+    private val endLensGrace = Runnable {
+        if (!isDestroyed && !isVideoMode) {
+            val shutter=findViewById<View>(R.id.shutter)
+            shutter.alpha=lensHandoff.alpha(shutter.isEnabled,android.os.SystemClock.uptimeMillis())
+        }
+    }
+
     private fun triggerCapture(shutter: View, forceBurst: Boolean) {
         closeFloatingPanels()
         if (isVideoMode) shutter.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
@@ -2231,6 +2467,14 @@ class MainActivity : Activity() {
         if (isVideoMode) {
             toggleVideoRecording()
             return
+        }
+        if (controller.canAcceptRetap()) {
+            if (controller.requestNextBurst {
+                    val prefs=lensPreferences()
+                    photoCaptureFeedback?.play(shutter,false,
+                        prefs.getBoolean(KEY_SHUTTER_HAPTICS,true),
+                        prefs.getInt(KEY_SHUTTER_HAPTICS_STRENGTH,DEFAULT_SHUTTER_HAPTICS_STRENGTH))
+                }) return
         }
         if (countdownRunnable != null) {
             setStatus("TIMER ALREADY RUNNING")
@@ -2411,6 +2655,7 @@ class MainActivity : Activity() {
     private fun enterVideoMode() {
         lastPhotoExposureMode = captureExposureMode
         isVideoMode = true
+        refreshSteadyPreview()
         hideManualControl()
         // Video owns a temporary AUTO session. Photo preferences and merge switches stay intact.
         captureExposureMode = CaptureExposureMode.AUTO
@@ -2456,6 +2701,7 @@ class MainActivity : Activity() {
         }
         Log.i(LOG_TAG, "video exit to $lastPhotoExposureMode")
         isVideoMode = false
+        refreshSteadyPreview()
         hideManualControl()
         recordingTools.stop()
         recordingTools.hide()
@@ -3792,6 +4038,16 @@ class MainActivity : Activity() {
         return true
     }
 
+    internal fun manualBracket(mode: LkrHdrMode): Boolean {
+        if (!applyMfsrSettings(mfsrSettings.copy(lkrHdr = mode))) return false
+        LkrTuning.prefs(this).edit().putBoolean(LuxAutoBracket.KEY, false).apply()
+        updateQuickControls()
+        return true
+    }
+
+    internal fun autoHighlightActive() = LuxAutoHighlight.active(
+        LkrTuning.prefs(this).getBoolean(LuxAutoBracket.KEY, true), mfsrSettings, captureExposureMode)
+
     internal fun applyMfsrSettings(settings: MfsrSettings): Boolean {
         if (!controller.setMfsrSettings(settings)) {
             setStatus("${mfsrSettings.label} LOCKED • SAVING")
@@ -3831,7 +4087,15 @@ class MainActivity : Activity() {
             setStatus("S • FIXED SHUTTER • NO BRACKET")
             return
         }
-        val next = when (mfsrSettings.lkrHdr) {
+        if (captureExposureMode == CaptureExposureMode.PROGRAM && mfsrSettings.lkrHdr == LkrHdrMode.OFF) {
+            if (applyMfsrSettings(mfsrSettings.copy(lkrHdr = LkrHdrMode.HIGHLIGHTS))) {
+                LkrTuning.prefs(this).edit().putBoolean(LuxAutoBracket.KEY, true).apply()
+                updateQuickControls()
+                setStatus("AUTO HIGHLIGHT")
+            }
+            return
+        }
+        val next = if (autoHighlightActive()) LkrHdrMode.OFF else when (mfsrSettings.lkrHdr) {
             LkrHdrMode.AUTO -> LkrHdrMode.X9U
             LkrHdrMode.X9U -> LkrHdrMode.WINDOW
             LkrHdrMode.WINDOW -> LkrHdrMode.ON
@@ -3839,7 +4103,7 @@ class MainActivity : Activity() {
             LkrHdrMode.HIGHLIGHTS -> LkrHdrMode.OFF
             LkrHdrMode.OFF -> LkrHdrMode.AUTO
         }
-        if (applyMfsrSettings(mfsrSettings.copy(lkrHdr = next))) {
+        if (manualBracket(next)) {
             val frames = mfsrSettings.activeFrameCount(lensPreferences().getInt(
                 KEY_RAW_ZSL_FRAME_COUNT, DEFAULT_RAW_ZSL_FRAME_COUNT))
             setStatus("EV • " + LucidHdrText.of(next, frames).line)
@@ -3930,7 +4194,7 @@ class MainActivity : Activity() {
                 val readoutName = readout.label.substringBefore(" · ")
                 RawLensDialogBuilder(this)
                     .setTitle("Shutter priority")
-                    .setMessage("$readoutName requires automatic exposure. Switch to the 12.5 MP readout to set shutter speed in S.")
+                    .setMessage("$readoutName requires automatic exposure. Switch to the 12.5 MP readout to set shutter speed in Shutter Mode.")
                     .setPositiveButton("Switch to 12.5 MP") { _, _ ->
                         shutterPriorityAfterReadoutSwitch = true
                         controller.selectLens("0", LapisRootProfile.Mode.NORMAL.argument)
@@ -3951,7 +4215,7 @@ class MainActivity : Activity() {
     private fun cycleCaptureFormat() {
         val selected = captureFormat.next()
         if (!controller.setCaptureFormat(selected)) {
-            setStatus("LOCKED • SAVING")
+            setStatus("WAIT FOR BURST")
             return
         }
         captureFormat = selected
@@ -4070,10 +4334,11 @@ class MainActivity : Activity() {
     }
 
     internal fun selectVfResolution(next: Int) {
+        if (LkrTuning.prefs(this).getBoolean(X9uPolicy.SAVER,false) || next !in VfResolution.OPTIONS) return
         vfResolution = next
         lensPreferences().edit().putInt(KEY_VF_RESOLUTION, next).apply()
         controller.setVfTargetLongEdge(next)
-        setStatus("VF • ${next}PX")
+        setStatus("VF • ${LuxPreviewDetail.label(next)}")
     }
 
     internal fun refreshCaptureFormatControl() {
@@ -4346,6 +4611,7 @@ class MainActivity : Activity() {
         agxShadowEv = lensPreferences().getFloat(KEY_JPEG_AGX_SHADOW_EV, 10f),
         agxHighlightEv = lensPreferences().getFloat(KEY_JPEG_AGX_HIGHLIGHT_EV, 6.5f),
         agxGamutCompression = lensPreferences().getFloat(KEY_JPEG_AGX_GAMUT, 0f),
+        adaptiveHighlights = lensPreferences().getBoolean(LuxAutoHighlight.ADAPTIVE, true),
         adaptiveExposureAuto = lensPreferences().getBoolean(KEY_JPEG_ADAPTIVE_EXPOSURE, true),
         adaptiveExposureProgramStrength = lensPreferences().let { preferences ->
             if (preferences.contains(KEY_JPEG_ADAPTIVE_PROGRAM)) {
@@ -4492,16 +4758,12 @@ class MainActivity : Activity() {
         shareLogUri(uri)
     }
 
-    internal fun rawZslFrameCountText(frameCount: Int): String =
-        "Burst / merge frames: $frameCount\n" +
-            "About ${frameCount * 25} MB for $frameCount RAW frames at 4080×3060"
-
     internal fun zslHybridTopupText(enabled: Boolean): String =
         if (enabled) "Top-up: ON • thin ring completes with fresh frames"
         else "Top-up: OFF • thin ring waits for refill"
 
     internal fun vfResolutionText(res: Int): String =
-        "VF resolution: ${res}px long edge (tap: 480→640→960→1080)"
+        "VF resolution: ${LuxPreviewDetail.label(res)}. Tap to change."
 
     internal fun vfPreviewModeText(): String =
         "VF preview: ${vfPreviewMode.name} (${vfPreviewMode.label(captureFormat)})"
@@ -4700,6 +4962,7 @@ class MainActivity : Activity() {
      * panel open and restart its idle timer. Quick-button and feature-tag taps pass through.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (previewPower.running) return super.dispatchTouchEvent(ev)
         if (isVideoMode && ev.actionMasked == MotionEvent.ACTION_DOWN) recordingTools.onInteraction()
         if (swallowQuickDismissGesture) {
             if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) quickDismissAllowsSwipe = false
@@ -4882,6 +5145,27 @@ class MainActivity : Activity() {
             if (isVideoMode && selected == QuickSection.CAPTURE) View.VISIBLE else View.GONE
     }
 
+    /** Picks the viewfinder guide and turns it on. */
+    private fun chooseCompositionGuide() {
+        val guides = CompositionGuide.entries
+        RawLensDialogBuilder(this)
+            .setTitle("Viewfinder guide")
+            .setSingleChoiceItems(guides.map { it.label }.toTypedArray(), guides.indexOf(compositionGuide)) { dialog, selected ->
+                compositionGuide = guides[selected]
+                gridEnabled = true
+                guideOverlay.guide = compositionGuide
+                guideOverlay.gridEnabled = true
+                lensPreferences().edit()
+                    .putString(KEY_GUIDE, compositionGuide.name)
+                    .putBoolean(KEY_GRID, true)
+                    .apply()
+                updateQuickControls()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     internal fun updateQuickControls() {
         if (!::gridQuick.isInitialized || !::levelQuick.isInitialized) return
         arrangeQuickControlRows()
@@ -4898,7 +5182,9 @@ class MainActivity : Activity() {
         if (dualRawEnabled && !controller.supportsDualRaw()) dualRawEnabled = false
         release.isEnabled = !dualRawEnabled
         release.alpha = if (dualRawEnabled) .4f else 1f
-        grid.text = "GRID\n${if (gridEnabled) "THIRDS" else "OFF"}"
+        grid.text = "GRID · HOLD\n${if (gridEnabled) compositionGuide.tileLabel else "OFF"}"
+        grid.contentDescription = "Viewfinder guide, ${compositionGuide.label}, ${if (gridEnabled) "on" else "off"}. " +
+            "Tap to turn ${if (gridEnabled) "off" else "on"}, long-press to choose a guide."
         histogram.text = "SCOPE\n${scopeTileLabel()}"
         val graph = if (scopeMode == ScopeMode.WAVEFORM) "waveform" else "histogram"
         val power = if (histogramEnabled) "on" else "off"
@@ -5005,13 +5291,15 @@ class MainActivity : Activity() {
                 CaptureExposureMode.SHUTTER_PRIORITY, CaptureExposureMode.MANUAL -> LkrHdrMode.OFF
                 else -> mfsrSettings.lkrHdr
             }
-            val hdrText = LucidHdrText.of(hdrMode, mfsrSettings.activeFrameCount(mergeCount))
+            val hdrText = if (autoHighlightActive())
+                LucidHdrText("Auto Highlight", "Adapts to clipping, noise and burst length", "EV BRACKET\nAUTO")
+                else LucidHdrText.of(hdrMode, mfsrSettings.activeFrameCount(mergeCount))
             setTextIfChanged(if (lkrOn) hdrText.tile else "EV BRACKET\nOFF")
             isSelected = lkrOn && hdrMode != LkrHdrMode.OFF
             alpha = if (lkrOn) 1f else 0.5f
             visibility = if (isVideoMode) View.GONE else View.VISIBLE
-            contentDescription = if (lkrOn) "Exposure bracketing. ${hdrText.full}. Tap to change. Hold for exposure choices."
-                else "Turn on LK-R to use exposure bracketing."
+            contentDescription = if (lkrOn) "Exposure bracketing. ${hdrText.full}. Tap to change. Hold for exposure controls."
+                else "Turn on LK-R to use exposure bracketing. Hold for exposure controls."
         }
         updateLkrZoomChip()
         setQuickTileState(hdrPlus, hdrPlusSettings.enabled)
@@ -5138,6 +5426,7 @@ class MainActivity : Activity() {
         const val KEY_RAW_VF_DEBUG_OVERLAY = "raw_vf_debug_overlay"
         const val KEY_VF_ENGINE_MODE = "vf_engine_mode"
         const val KEY_GRID = "viewfinder_grid"
+        const val KEY_GUIDE = "viewfinder_guide"
         const val KEY_HISTOGRAM = "viewfinder_histogram"
         const val KEY_LEVEL = "viewfinder_level"
         const val KEY_SCOPE_MODE = "scope_mode"

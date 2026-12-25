@@ -501,6 +501,7 @@ bool Solver::solveBegin(const float* frames, int Kall, int h, int w, float* p, c
   S.gpu_ms = ls.ms_total - ls.ms_host;
   S.submits = ls.submits;
   S.prior_ms = ls.ms_prior;
+  S.nonfinite = ls.nonfinite;
   S.prior_calls = ls.prior_calls;
   const int H = prm.s * h, W = prm.s * w;
   // Learned post-fit prior (opt-in, LKRL_PRIOR=1 / debug.lkr.prior=1): corrects Lite's merged image before

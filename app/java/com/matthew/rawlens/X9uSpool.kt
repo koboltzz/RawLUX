@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RawLUX camera changes, 2026-12-22
+// X9U.2, 2026-12-22
 package com.matthew.rawlens
 
 import java.io.File

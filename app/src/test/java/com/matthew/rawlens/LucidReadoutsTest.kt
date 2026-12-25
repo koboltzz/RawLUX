@@ -52,7 +52,7 @@ class LucidReadoutsTest {
         assertEquals("Strong · -3 EV", LucidHdrText.of(LkrHdrMode.WINDOW, 3).full)
         assertEquals("Balanced · -2 EV", LucidHdrText.of(LkrHdrMode.X9U, 3).full)
         assertEquals("Off · 0 EV", LucidHdrText.of(LkrHdrMode.OFF, 6).full)
-        assertEquals("Auto · ZSL only\n-3 / -6 / +1.5 EV as needed",LucidHdrText.of(LkrHdrMode.AUTO, 6).full)
+        assertEquals("Auto · ZSL Mode only\n-3 / -6 / +1.5 EV as needed",LucidHdrText.of(LkrHdrMode.AUTO, 6).full)
     }
 
     @Test fun windowLabelsTrackAllRequestedStopsFromTheCapturePlanner() {

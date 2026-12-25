@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RawLUX display-referred, chroma-only pass on a mutable RGBA8888 JPEG base.
+// RawLens Lucid R3. Display-referred, chroma-only pass on a mutable RGBA8888 JPEG base.
 // The two signed opponent channels are R-G and B-G. The correction stays in gamut.
 // All guide reads refer to the unmodified image, including the line support check.
 #include <stddef.h>
@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include "lux_reference.h"
 #ifdef __ANDROID__
 #include <time.h>
 #endif
@@ -18,7 +19,12 @@
 typedef struct {
     uint8_t *base,*border,*work;
     size_t stride, bytes;
-    int w,h,top,end;
+    int w,h,top,end,experiments;
+    const LuxReference* reference;
+    const LuxSupport* map;
+    float sx,sy,ox,oy;
+    int firstY,examined,protectedColor,confirmed,profiling,collect;
+    int64_t colourCpuNs,colourWallNs,shadowCpuNs;
     float base_amount,extra,smooth,sharp,boost;
 } LuxBand;
 
@@ -36,6 +42,7 @@ static int du(const uint8_t *p) { return p[0]-p[1]; }
 static int dv(const uint8_t *p) { return p[2]-p[1]; }
 static int sq(int x) { return x*x; }
 static int nearest(float x) { return (int)(x+(x<0?-.5f:.5f)); }
+#include "lux_support.inc"
 static int gap(UV a, UV b) { return sq(a.u-b.u)+sq(a.v-b.v); }
 static float guideWeight(UV a,int u,int v,int spatial) {
     float w=92.f+sq(a.u-u)+sq(a.v-v);
@@ -134,6 +141,12 @@ static void lucid_band(LuxBand *img) {
             const int limit=light<80?26:light<155?19:13;
             float k=amount*(light<80?1.f:light<155?.84f:.65f);
             if(dist>sq(limit)) k*=(float)sq(limit)/dist;
+            if(img->map && dist>=9){
+                LuxWeights z=lx_weight19(img,x,y,0,0);
+                // The base slider is already at full strength on many dark
+                // pixels. Adapt the outlier cap and preserve color boundaries.
+                k=fminf(1.f,k*(1.f+.30f*z.noise))*(1.f-.32f*z.protect-.16f*z.edge);
+            }
             if ((dist>=25 || sq(u)+sq(v)>=64 || gap(a,d)>64 || gap(b,c)>64) &&
                 y>0 && y+1<h && x>0 && x+1<w &&
                 supported(prev+4*x,p,next+4*x,u,v,dist)) continue;
@@ -144,13 +157,43 @@ static void lucid_band(LuxBand *img) {
 
 #include "rawlux.inc"
 #include "lux_rim.inc"
+#include "lux_lights.inc"
+#include "lux_vote.inc"
+#include "lux_guard.inc"
+#include "lux_contour.inc"
 #include "lux_bands.inc"
 
 #ifdef __ANDROID__
 #include <jni.h>
 #include <android/bitmap.h>
+JNIEXPORT jboolean JNICALL Java_com_matthew_rawlens_X9uResidual_nativeProtect(
+        JNIEnv *env,jclass cls,jobject rgb,jint w,jint h,jobject guide,jintArray counters){
+    (void)cls;
+    if(!rgb || !guide || (counters && (*env)->GetArrayLength(env,counters)<7))return JNI_FALSE;
+    jlong size=(*env)->GetDirectBufferCapacity(env,guide);
+    jlong pixels=(*env)->GetDirectBufferCapacity(env,rgb);
+    if(w<64 || h<64 || w>32768 || h>32768 || size<64 || size>24*1024*1024 ||
+       pixels<12LL*w*h)return JNI_FALSE;
+    jint sums[7]={0};
+    int ok=lux_protect((*env)->GetDirectBufferAddress(env,rgb),w,h,
+        (*env)->GetDirectBufferAddress(env,guide),(size_t)size,counters?sums:NULL);
+    if(ok && counters)(*env)->SetIntArrayRegion(env,counters,0,7,sums);
+    return ok?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_com_matthew_rawlens_X9uResidual_nativeLights(
+        JNIEnv *env,jclass cls,jobject bitmap) {
+    (void)cls;
+    AndroidBitmapInfo info;
+    void *pixels=NULL;
+    if (!bitmap || AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        AndroidBitmap_lockPixels(env,bitmap,&pixels)!=ANDROID_BITMAP_RESULT_SUCCESS) return -1;
+    int changed=lux_lights((uint8_t*)pixels,(int)info.width,(int)info.height,info.stride);
+    AndroidBitmap_unlockPixels(env,bitmap);
+    return changed;
+}
 JNIEXPORT jint JNICALL Java_com_matthew_rawlens_X9uResidual_nativeFinish(
-        JNIEnv *env,jclass cls,jobject bitmap,jfloat strength,jfloat residual,jfloat smooth,jfloat sharp,jint workers,jboolean live_lkr,jintArray edge_stats) {
+        JNIEnv *env,jclass cls,jobject bitmap,jfloat strength,jfloat residual,jfloat smooth,jfloat sharp,jint workers,jboolean live_lkr,jintArray edge_stats,jint flags,jobject guide,jintArray counters) {
     (void)cls;
     AndroidBitmapInfo info;
     void *pixels=NULL;
@@ -158,13 +201,50 @@ JNIEXPORT jint JNICALL Java_com_matthew_rawlens_X9uResidual_nativeFinish(
         info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888 ||
         AndroidBitmap_lockPixels(env,bitmap,&pixels)!=ANDROID_BITMAP_RESULT_SUCCESS) return 0;
     int report[2]={0,-1};
-    int count=lux_run_controlled((uint8_t *)pixels,(int)info.width,(int)info.height,info.stride,
-                      strength,residual,smooth,sharp,workers,live_lkr,edge_stats?report:NULL);
+    int totals[6]={0};
+    const void* ptr=guide?(*env)->GetDirectBufferAddress(env,guide):NULL;
+    jlong bytes=ptr?(*env)->GetDirectBufferCapacity(env,guide):0;
+    int count=lx_run_profiled((uint8_t *)pixels,(int)info.width,(int)info.height,info.stride,
+                      strength,residual,smooth,sharp,workers,live_lkr,edge_stats?report:NULL,flags,
+                      ptr,bytes>0?(size_t)bytes:0,counters?totals:NULL,counters?totals+3:NULL);
     AndroidBitmap_unlockPixels(env,bitmap);
+    if(count && counters && (*env)->GetArrayLength(env,counters)>=3)
+        (*env)->SetIntArrayRegion(env,counters,0,(*env)->GetArrayLength(env,counters)>=6?6:3,totals);
     if(count && edge_stats && (*env)->GetArrayLength(env,edge_stats)>=2) {
         const jint results[2]={report[0],report[1]};
         (*env)->SetIntArrayRegion(env,edge_stats,0,2,results);
     }
     return count;
+}
+#endif
+
+#ifdef __ANDROID__
+#include "lux_background.h"
+JNIEXPORT jboolean JNICALL Java_com_matthew_rawlens_X9uResidual_nativeBackground(
+        JNIEnv *env,jclass cls,jobject plane,jint w,jint h,jint stride,jint bits,
+        jint topGreen,jfloatArray result) {
+    (void)cls;
+    if(!plane || !result || (*env)->GetArrayLength(env,result)!=8)return JNI_FALSE;
+    jlong size=(*env)->GetDirectBufferCapacity(env,plane);
+    jfloat scores[8];
+    if(size<1 || !lux_bg_score((*env)->GetDirectBufferAddress(env,plane),(size_t)size,
+                              w,h,stride,bits,topGreen,scores))return JNI_FALSE;
+    (*env)->SetFloatArrayRegion(env,result,0,8,scores);
+    return JNI_TRUE;
+}
+JNIEXPORT jdouble JNICALL Java_com_matthew_rawlens_X9uResidual_nativePackedScore(
+        JNIEnv *env,jclass cls,jobject plane,jint w,jint h,jint stride,jint bits,
+        jintArray cfa,jfloatArray black) {
+    (void)cls;
+    if(!plane || !cfa || !black || (*env)->GetArrayLength(env,cfa)!=4 ||
+       (*env)->GetArrayLength(env,black)!=4)return NAN;
+    jlong size=(*env)->GetDirectBufferCapacity(env,plane);
+    if(size<1)return NAN;
+    jint colors[4];
+    jfloat levels[4];
+    (*env)->GetIntArrayRegion(env,cfa,0,4,colors);
+    (*env)->GetFloatArrayRegion(env,black,0,4,levels);
+    return lx_packed_score((*env)->GetDirectBufferAddress(env,plane),(size_t)size,
+                            w,h,stride,bits,colors,levels);
 }
 #endif

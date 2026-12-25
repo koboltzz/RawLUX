@@ -1002,6 +1002,10 @@ class RawDevelopmentCoordinator(context: Context) {
                         r.excessEv, r.minGainEv, r.touched * 100, android.os.SystemClock.elapsedRealtime() - t0))
             }.onFailure { Log.w(LOG_TAG, "Local highlight compression skipped", it) }
         }
+        val look = if (outputSettings.adaptiveHighlights && outputSettings.toneMapper == PhotoToneMapper.AGX) {
+            val sigma = LuxAutoHighlight.noise(metadata.sensitivityIso ?: 0, 100, metadata.noiseProfile?.toDoubleArray())
+            outputSettings.copy(luxHighlightStrength = LuxAutoHighlight.strength(sigma))
+        } else outputSettings
         val transform = SceneLinearColorProcessor.resolve(sceneMetadata, guardedExposure)
         return amaze.processMfsrRgb(
             rgb, width, height,
@@ -1012,7 +1016,7 @@ class RawDevelopmentCoordinator(context: Context) {
         ) { output ->
             consumeCaptureSharpened(output, transform,
                 capturePattern(metadata),
-                settings.denoise.captureSharpening, metadata) { aces -> finishJpeg(aces, outputSettings) }
+                settings.denoise.captureSharpening, metadata) { aces -> finishJpeg(aces, look) }
         }
     }
 

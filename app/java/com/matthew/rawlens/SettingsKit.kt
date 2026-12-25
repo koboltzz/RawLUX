@@ -41,6 +41,9 @@ internal class SettingsKit(
         setPadding(dp(16), dp(6), dp(16), dp(12))
     }
 
+    /** Keep essential explanations visible when section help is folded into the info icon. */
+    fun inlineHint(text: String): TextView = sectionDesc(text).apply { tag = null }
+
     fun settingsButton(label: String, active: Boolean = false): Button =
         Button(activity).apply {
             text = label
@@ -320,7 +323,9 @@ internal class SettingsKit(
                 child.setTextColor(android.content.res.ColorStateList(
                     arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
                     intArrayOf(activity.getColor(R.color.text_muted), activity.getColor(R.color.text_primary))))
-                child.setPadding(dp(16), dp(4), dp(14), dp(4))
+                val groupInset = if (child is android.widget.RadioButton && parent is android.widget.RadioGroup)
+                    minOf(dp(16),parent.paddingStart) else 0
+                child.setPaddingRelative(dp(16)-groupInset, dp(4), dp(14), dp(4))
             }
             is Button -> {
                 styleRow(child)

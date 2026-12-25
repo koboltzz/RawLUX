@@ -23,8 +23,9 @@ internal object X9uDefaults {
             for ((store, values) in stores) {
                 val prefs = context.getSharedPreferences(store, Context.MODE_PRIVATE)
                 val editor = prefs.edit()
-                for ((key, value) in values) {
+                for ((key, supplied) in values) {
                     if (prefs.contains(key) || !Lucid.allow(store, key, x9u)) continue
+                    val value = initialValue(key,supplied,x9u)
                     when (value) {
                         is Boolean -> editor.putBoolean(key, value)
                         is Int -> editor.putInt(key, value)
@@ -41,6 +42,26 @@ internal object X9uDefaults {
         } catch (e: Exception) {
             Log.e("RawLensX9U", "Could not initialize X9U defaults", e)
         }
+    }
+
+    /** Use the bundled look only on the device family it was tuned on.
+     * installOnce skips every user-supplied key, including restored values. */
+    fun initialValue(key: String, supplied: Any, x9u: Boolean): Any = when {
+        x9u -> supplied
+        key == "raw_zsl_frame_count" -> 6
+        key in setOf("jpeg_agx_contrast", "jpeg_agx_saturation",
+            "jpeg_agx_purity", "jpeg_highlight_shoulder") -> 1f
+        else -> supplied
+    }
+
+    // No persistent profile flag. Sliders and imported values are authoritative.
+    fun base(s: JpegOutputSettings) = agx(s).copy(agxContrast=1f, agxSaturation=1f,
+        agxPurityBoost=1f, highlightShoulder=1f)
+
+    fun profileName(s: JpegOutputSettings): String = when (s) {
+        agx(s) -> "RawLUX Calibrated · OPPO X9U"
+        base(s) -> "AgX Base"
+        else -> "Custom"
     }
 
     /** Restore just the custom colour curve, leaving output formats and capture controls alone. */

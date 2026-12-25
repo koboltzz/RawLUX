@@ -48,7 +48,8 @@ class SettingsTransfer(
             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = if (lensProfiles) "application/zip" else "application/json"
-                putExtra(Intent.EXTRA_TITLE, if (lensProfiles) "rawlens-lens-profiles-$stamp.zip" else "rawlens-settings-$stamp.json")
+                putExtra(Intent.EXTRA_TITLE, if (lensProfiles) "rawlens-lens-profiles-$stamp.zip"
+                    else "RawLUX-${LuxMigration.label(activity.packageName)}-$stamp.json")
             }
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, exportRequestCode)
@@ -58,7 +59,7 @@ class SettingsTransfer(
         }
     }
 
-    fun import() {
+    fun import(request: Int = importRequestCode) {
         try {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -67,7 +68,7 @@ class SettingsTransfer(
                     else arrayOf("application/json", "text/plain"))
             }
             @Suppress("DEPRECATION")
-            activity.startActivityForResult(intent, importRequestCode)
+            activity.startActivityForResult(intent, request)
         } catch (_: Exception) {
             setStatus("FILE PICKER UNAVAILABLE")
         }
@@ -112,6 +113,7 @@ class SettingsTransfer(
                         }.show()
                 } else {
                     val count = apply(SettingsBackup.fromJson(read(uri)))
+                    syncDiagnostics()
                     promptRestart(count)
                 }
             } catch (_: Exception) {
@@ -121,7 +123,7 @@ class SettingsTransfer(
     }
 
     @Throws(IOException::class)
-    private fun read(uri: Uri): String {
+    internal fun read(uri: Uri): String {
         activity.contentResolver.openInputStream(uri)?.use { stream ->
             val out = ByteArrayOutputStream()
             val buf = ByteArray(8192)
@@ -144,7 +146,15 @@ class SettingsTransfer(
      * crafted backup can touch another preferences file.
      */
     private fun apply(stores: Map<String, Map<String, Any>>): Int {
-        if (!lensProfiles) return writeStores(stores)
+        if (!lensProfiles) {
+            val original = activity.luxSnapshot(stores.keys.filter { it in SettingsBackup.KNOWN_STORES }.toSet())
+            return try {
+                writeStores(stores)
+            } catch (failure: Exception) {
+                try { writeStores(original) } catch (rollback: Exception) { failure.addSuppressed(rollback) }
+                throw failure
+            }
+        }
         val original = LensProfilesBackup.stores.associateWith { name ->
             activity.getSharedPreferences(name, Context.MODE_PRIVATE).all
                 .filterValues { it != null }.mapValues { it.value!! }
@@ -158,7 +168,43 @@ class SettingsTransfer(
         }
     }
 
-    private fun writeStores(stores: Map<String, Map<String, Any>>): Int {
+    /** Journal just the keys we touch. Other settings, including new features
+     * and installation-scoped values, should not change during migration. */
+    internal fun overlay(plan: LuxMigration.Plan, original: LuxStores) {
+        check(!lensProfiles)
+        // Old backups with no edge key meant 0%. Only undo a fresh seed,
+        // never override a value the user has adjusted in this installation.
+        val store = SettingsBackup.STORE_MAIN
+        val values = if (original[store]?.get(LuxJpeg.AUTO_EDGES)==true && store in plan.values) {
+            val main = plan.values.getValue(store)
+            plan.values + (store to (mapOf(LuxJpeg.SHARP to 0) + main + (LuxJpeg.AUTO_EDGES to false)))
+        } else plan.values
+        try {
+            writeStores(values, overlay = true)
+        } catch (failure: Exception) {
+            for ((name, entries) in values) {
+                try {
+                    val before = original[name].orEmpty().filterKeys { it in entries }
+                    writeStores(mapOf(name to before), overlay = true, remove = entries.keys - before.keys)
+                } catch (rollback: Exception) { failure.addSuppressed(rollback) }
+            }
+            throw failure
+        }
+        syncDiagnostics()
+    }
+
+    // A settings import can change the master switch without recreating the Activity.
+    private fun syncDiagnostics() {
+        val host = activity as? MainActivity ?: return
+        val prefs = LkrTuning.prefs(host)
+        val enabled = LuxLensMeasurements.enabled(prefs)
+        if (!enabled) LuxLensMeasurements.clearLocal(host)
+        host.updatePerformanceDiagnostics(enabled)
+        host.controllerIfReady?.refreshGyroRate()
+    }
+
+    private fun writeStores(stores: Map<String, Map<String, Any>>, overlay: Boolean = false,
+                            remove: Set<String> = emptySet()): Int {
         var count = 0
         for ((name, entries) in stores) {
             if (name !in (if (lensProfiles) LensProfilesBackup.stores else SettingsBackup.KNOWN_STORES)) continue
@@ -166,7 +212,7 @@ class SettingsTransfer(
             val editor = prefs.edit()
             if (lensProfiles && name == SettingsBackup.STORE_MAIN) {
                 LensProfilesBackup.selectionKeys.forEach { editor.remove(it) }
-            } else editor.clear()
+            } else if (overlay) remove.forEach { editor.remove(it) } else editor.clear()
             for ((key, value) in entries) {
                 when (value) {
                     is Boolean -> editor.putBoolean(key, value)
@@ -188,13 +234,11 @@ class SettingsTransfer(
     }
 
     private fun promptRestart(count: Int) {
-        RawLensDialogBuilder(activity)
-            .setTitle("Settings imported")
-            .setMessage("$count values restored. Restart to apply them?")
-            .setPositiveButton("Restart") { _, _ -> activity.recreate() }
-            .setNegativeButton("Later") { _, _ -> setStatus("SETTINGS IMPORTED • RESTART TO APPLY") }
-            .setCancelable(false)
-            .show()
+        LuxPanel(activity, "Settings imported")
+            .body("$count values restored. Reload to apply them?")
+            .action("Reload RawLUX") { activity.recreate() }
+            .action("Later") { setStatus("SETTINGS IMPORTED • RESTART TO APPLY") }
+            .show(cancelable = false)
     }
 
     private companion object {

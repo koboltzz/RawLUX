@@ -24,23 +24,25 @@ namespace {
 // Separable box mean, radius r, clamp-to-edge.
 void Box(const std::vector<float>& in, std::vector<float>* out, int h, int w, int r) {
   std::vector<float> tmp(in.size());
-  const float inv = 1.0f / float(2 * r + 1);
+  // Do the subtraction itself in double. A bright outlier leaving a running
+  // window must not leave a residual along the rest of the row or column.
+  const double inv = 1.0 / double(2 * r + 1);
   for (int y = 0; y < h; ++y) {
     const float* row = &in[size_t(y) * w];
-    float s = 0;
+    double s = 0;
     for (int t = -r; t <= r; ++t) s += row[std::clamp(t, 0, w - 1)];
     for (int x = 0; x < w; ++x) {
       tmp[size_t(y) * w + x] = s * inv;
-      s += row[std::min(x + r + 1, w - 1)] - row[std::max(x - r, 0)];
+      s += double(row[std::min(x + r + 1, w - 1)]) - row[std::max(x - r, 0)];
     }
   }
   out->resize(in.size());
   for (int x = 0; x < w; ++x) {
-    float s = 0;
+    double s = 0;
     for (int t = -r; t <= r; ++t) s += tmp[size_t(std::clamp(t, 0, h - 1)) * w + x];
     for (int y = 0; y < h; ++y) {
       (*out)[size_t(y) * w + x] = s * inv;
-      s += tmp[size_t(std::min(y + r + 1, h - 1)) * w + x] - tmp[size_t(std::max(y - r, 0)) * w + x];
+      s += double(tmp[size_t(std::min(y + r + 1, h - 1)) * w + x]) - tmp[size_t(std::max(y - r, 0)) * w + x];
     }
   }
 }
@@ -118,7 +120,9 @@ void LowFreqChroma(float* rgb, int w, int h, const float wb[3], float k, float n
     for (size_t i = 0; i < ln; ++i) cy[i] = C[i] * Yl[i];
     Box(cy, &ccy, lh, lw, r);
     for (size_t i = 0; i < ln; ++i) {
-      a[i] = (ccy[i] - my[i] * mc[i]) / (vy[i] + gY * mdl[i] + 1e-12f);
+      // Ill-conditioned flat patches can have almost zero luma variance.
+      const float slope = (ccy[i] - my[i] * mc[i]) / (vy[i] + gY * mdl[i] + 1e-12f);
+      a[i] = std::isfinite(slope) ? std::clamp(slope,-8.f,8.f) : 0.f;
       b[i] = mc[i] - a[i] * my[i];
     }
     Box(a, &A, lh, lw, r);
@@ -147,8 +151,13 @@ void LowFreqChroma(float* rgb, int w, int h, const float wb[3], float k, float n
     std::vector<float>& d = c == 0 ? dU : dV;
     double ws = 0;
     for (size_t i = 0; i < ln; ++i) {
-      const float wgt = e[i] / (e[i] + k * g2 * mdl[i] + 1e-20f);
-      d[i] = (wgt - 1.0f) * Rs[i];
+      // Energy and variance cannot be negative. Fail closed locally before
+      // interpolating corrections into the full-resolution JPEG and DNG.
+      const float energy = std::max(0.f,e[i]);
+      const float wgt = energy / (energy + k * g2 * mdl[i] + 1e-20f);
+      const float delta = (wgt - 1.0f) * Rs[i];
+      const float limit = .008f + .5f*std::abs(Yl[i]) + 3.f*std::sqrt(mdl[i]);
+      d[i] = std::isfinite(delta) && std::abs(delta) <= limit ? delta : 0.f;
       ws += wgt;
     }
     s2out[c] = s2; wmean[c] = float(ws / double(ln));

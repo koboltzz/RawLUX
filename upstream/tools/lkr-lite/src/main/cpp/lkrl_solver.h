@@ -97,7 +97,7 @@ struct LiteParams {
 struct LiteStats {
   double ms_total = 0, ms_gpu = 0, ms_host = 0, ms_prior = 0;
   int submits = 0, prior_calls = 0;
-  size_t nonfinite = 0;   // output pixels the NaN safety net replaced (0 in a healthy merge)
+  size_t nonfinite = 0;   // output pixels the reference safety net replaced (0 in a healthy merge)
   std::string profile;
 };
 

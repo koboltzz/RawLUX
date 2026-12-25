@@ -5,7 +5,6 @@ import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.roundToInt
@@ -75,76 +74,78 @@ internal fun SettingsKit.lucidSlider(
     return parent
 }
 
-/** Use wrapping choice rows so each mode's explanation stays readable on narrow screens. */
-internal fun MainActivity.chooseLucidHdr(current: LkrHdrMode, frames: Int, onPick: (LkrHdrMode) -> Unit) {
-    val activity = this
-    val modes = listOf(LkrHdrMode.X9U, LkrHdrMode.WINDOW, LkrHdrMode.ON,
-        LkrHdrMode.HIGHLIGHTS, LkrHdrMode.AUTO, LkrHdrMode.OFF)
-    val choices = modes.map { LucidHdrText.choice(it, frames) }
-    val builder = RawLensDialogBuilder(activity)
-    val adapter = object : ArrayAdapter<String>(builder.context, android.R.layout.select_dialog_singlechoice, choices) {
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val row = super.getView(position, convertView, parent) as TextView
-            row.isSingleLine = false
-            row.ellipsize = null
-            row.maxLines = Int.MAX_VALUE
-            row.textSize = 14f
-            val choice = choices[position]
-            val split = choice.indexOf('\n')
-            row.text = android.text.SpannableString(choice).apply {
-                setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD),0,split,33)
-                setSpan(android.text.style.RelativeSizeSpan(1.13f),0,split,33)
-                setSpan(android.text.style.ForegroundColorSpan(activity.getColor(R.color.text_secondary)),
-                    split+1, length, 33)
-            }
-            row.setTextColor(activity.getColor(R.color.text_primary))
-            row.setPaddingRelative(row.paddingStart, dp(12), dp(12), dp(12))
-            row.minHeight = dp(52)
-            return row
-        }
-    }
-    builder.setTitle("Highlight protection · $frames frames")
-        .setSingleChoiceItems(adapter, modes.indexOf(current)) { dialog, index ->
-            dialog.dismiss()
-            if (modes[index] != current) onPick(modes[index])
-        }
-        .setNegativeButton("Cancel", null)
-        .show()
-}
-
-/** The title and hint are one tap target. Keep the hint outside collapsible help. */
+/** The label and switch share a tap target. Keep hints outside collapsible help. */
 internal fun SettingsKit.luxSwitch(
     title: String, hint: String, checked: Boolean, commit: (Boolean) -> Unit
-): LinearLayout {
-    val control = settingsCheck("", checked).apply {
-        contentDescription = "$title. $hint"
-        minHeight = dp(48)
-        setOnCheckedChangeListener { _, value -> commit(value) }
+): LinearLayout = LuxSwitchRow(this, title, hint, checked, commit).view
+
+/** Call disabledBecause when a prerequisite changes. Show the effective state
+ * while keeping the user's own choice intact, including an implicit default. */
+internal class LuxSwitchRow(
+    kit: SettingsKit, private val title: String, private val descriptionText: String,
+    checked: Boolean, commit: (Boolean) -> Unit
+) {
+    private val label = TextView(kit.activity).apply {
+        text = title
+        textSize = 15f
+        setTextColor(kit.activity.getColor(R.color.text_primary))
     }
-    val labels = LinearLayout(activity).apply {
-        orientation = LinearLayout.VERTICAL
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        setPaddingRelative(0, 0, dp(12), 0)
-        addView(TextView(activity).apply {
-            text = title
-            textSize = 15f
-            setTextColor(activity.getColor(R.color.text_primary))
-        })
-        addView(TextView(activity).apply {
-            text = hint
-            textSize = 13f
-            setTextColor(activity.getColor(R.color.text_secondary))
-            setPadding(0, dp(3), 0, 0)
-        })
+    private val explanation = TextView(kit.activity).apply {
+        text = descriptionText
+        textSize = 13f
+        setTextColor(kit.activity.getColor(R.color.text_secondary))
+        setPadding(0, kit.dp(3), 0, 0)
     }
-    return LinearLayout(activity).apply {
+    private var choice = checked
+    private var binding = false
+    private var locked = false
+    private val control = kit.settingsCheck("", checked).apply {
+        contentDescription = "$title. $descriptionText"
+        minHeight = kit.dp(48)
+        setOnCheckedChangeListener { button, value ->
+            if (binding) return@setOnCheckedChangeListener
+            if (locked) {
+                button.isChecked = false
+                return@setOnCheckedChangeListener
+            }
+            choice = value
+            commit(value)
+        }
+    }
+    val view = LinearLayout(kit.activity).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPaddingRelative(dp(16), dp(12), dp(14), dp(12))
+        setPaddingRelative(kit.dp(16), kit.dp(12), kit.dp(14), kit.dp(12))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(LinearLayout(kit.activity).apply {
+            orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            setPaddingRelative(0, 0, kit.dp(12), 0)
+            addView(label)
+            addView(explanation)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         addView(control, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        setOnClickListener { control.performClick() }
+        setOnClickListener { if (!locked) control.performClick() }
         isFocusable = false
+    }
+
+    /** Keep the reason readable even with help collapsed or after a search. */
+    fun disabledBecause(reason: String?) {
+        locked = reason != null
+        view.isEnabled = !locked
+        view.isClickable = !locked
+        label.isEnabled = !locked
+        label.alpha = if (locked) .45f else 1f
+        explanation.text = reason ?: descriptionText
+        control.isEnabled = !locked
+        control.isClickable = !locked
+        control.alpha = label.alpha
+        control.contentDescription = "$title. ${reason ?: descriptionText}"
+        binding = true
+        try {
+            control.isChecked = !locked && choice
+        } finally {
+            binding = false
+        }
     }
 }

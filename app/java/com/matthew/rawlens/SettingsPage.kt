@@ -20,4 +20,5 @@ internal class SettingsPage(
     val tabs: List<Button>,
 ) {
     lateinit var dialog: Dialog
+    var preview: LuxPreviewMenu = LuxPreviewMenu()
 }

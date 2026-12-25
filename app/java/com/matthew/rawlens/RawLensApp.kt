@@ -15,6 +15,7 @@ import android.app.Application
 class RawLensApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        LuxJpeg.seedDirectionalDefault(this)
         CameraColorRepair.cameraManager =
             getSystemService(android.hardware.camera2.CameraManager::class.java)
         try {

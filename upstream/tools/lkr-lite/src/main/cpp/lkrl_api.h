@@ -227,6 +227,7 @@ struct SolveParams {
 };
 
 struct SolveStats {
+  size_t nonfinite = 0;  // Per-tile reference substitutions including finite outliers.
   float L = 0.0f;
   double gpu_ms = 0.0, prior_ms = 0.0, total_ms = 0.0;
   int prior_calls = 0, submits = 0, power_iters_used = 0;

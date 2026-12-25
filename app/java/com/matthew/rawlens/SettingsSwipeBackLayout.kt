@@ -32,7 +32,7 @@ internal class SettingsSwipeBackLayout(context: Context, private val onBack: () 
                 downX = ev.x
                 downY = ev.y
                 taken = false
-                tracking = !startsOnHorizontalControl(this, ev.rawX.toInt(), ev.rawY.toInt())
+                tracking = !startsOnHorizontalControl(this, ev.x.toInt(), ev.y.toInt())
             }
             MotionEvent.ACTION_MOVE -> if (tracking && !taken) {
                 val dx = ev.x - downX
@@ -66,14 +66,12 @@ internal class SettingsSwipeBackLayout(context: Context, private val onBack: () 
 
     private fun startsOnHorizontalControl(view: View, x: Int, y: Int): Boolean {
         if (!view.isShown) return false
-        val bounds = Rect()
-        val location = IntArray(2)
-        view.getLocationOnScreen(location)
-        bounds.set(location[0], location[1], location[0] + view.width, location[1] + view.height)
-        if (!bounds.contains(x, y)) return false
+        if (x !in 0 until view.width || y !in 0 until view.height) return false
         if (view is Slider || view is SeekBar || view is HorizontalScrollView) return true
         if (view is ViewGroup) for (i in 0 until view.childCount) {
-            if (startsOnHorizontalControl(view.getChildAt(i), x, y)) return true
+            val child=view.getChildAt(i)
+            if (startsOnHorizontalControl(child,x+view.scrollX-child.x.toInt(),
+                    y+view.scrollY-child.y.toInt())) return true
         }
         return false
     }

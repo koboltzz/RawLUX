@@ -3,8 +3,8 @@
     <dimen name="capture_panel_min_height">224dp</dimen>
     <dimen name="shutter_ring_size">72dp</dimen>
     <dimen name="capture_inner_button">48dp</dimen>
-    <dimen name="capture_inner_gap">8dp</dimen>
-    <dimen name="capture_outer_gap">14dp</dimen>
+    <dimen name="capture_inner_gap">14dp</dimen>
+    <dimen name="capture_outer_gap">8dp</dimen>
     <!-- The dial face is 12dp smaller than its touch target. -->
     <dimen name="mode_dial_size">86dp</dimen>
     <dimen name="mode_dial_compact_size">70dp</dimen>

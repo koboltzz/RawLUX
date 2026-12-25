@@ -77,13 +77,7 @@ internal object RawLensUi {
     fun showFullscreen(dialog: android.app.Dialog, root: View) {
         val context = dialog.context
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        dialog.setContentView(root)
-        val base = intArrayOf(root.paddingLeft, root.paddingTop, root.paddingRight, root.paddingBottom)
-        root.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = safeInsets(insets, view)
-            view.setPadding(base[0] + safe.left, base[1] + safe.top, base[2] + safe.right, base[3] + safe.bottom)
-            insets
-        }
+        LuxMenuLayout.showIn(dialog,root.context,root)
         // Size and place the window before it is shown, so it never appears at one
         // size and snaps to another.
         dialog.window?.let { window ->
@@ -129,12 +123,7 @@ internal object RawLensUi {
             params.weight = 1f
             section.layoutParams = params
         }
-        content.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = safeInsets(insets, view)
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-            insets
-        }
-        content.requestApplyInsets()
+
     }
 
     fun styleDialog(dialog: AlertDialog) {
@@ -146,9 +135,6 @@ internal object RawLensUi {
         // Dialogs rely on platform resize behavior when the keyboard opens.
         @Suppress("DEPRECATION")
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        val metrics = context.resources.displayMetrics
-        val width = minOf(metrics.widthPixels - dp(context, 24), dp(context, 560))
-        window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         fun polish(view: View) {
             view.isVerticalScrollBarEnabled = false
             view.isHorizontalScrollBarEnabled = false
@@ -213,19 +199,19 @@ internal object RawLensUi {
                 }
             }
         }
-        // Measure the final styled content before attaching a visible window.
-        val maxHeight = (metrics.heightPixels * .85f).toInt()
-        window.decorView.measure(
-            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST)
-        )
-        window.setLayout(width, window.decorView.measuredHeight.coerceAtMost(maxHeight))
+
     }
 }
 
 /** All app-owned alerts share styling while callers retain their existing callbacks. */
-internal class RawLensDialogBuilder(context: Context) : AlertDialog.Builder(context, R.style.ThemeOverlay_RawLens_Dialog) {
+internal class RawLensDialogBuilder(private val host: Context) : AlertDialog.Builder(host, R.style.ThemeOverlay_RawLens_Dialog) {
     private var page = false
+    private var outside = true
+    override fun setCancelable(cancelable:Boolean):RawLensDialogBuilder {
+        outside = cancelable
+        super.setCancelable(cancelable)
+        return this
+    }
     private var titleText: CharSequence? = null
 
     /**
@@ -289,6 +275,15 @@ internal class RawLensDialogBuilder(context: Context) : AlertDialog.Builder(cont
                 // page appear as a small dialog and then jump.
                 RawLensUi.pageDialog(dialog)
                 dialog.setOnShowListener { dialog.window?.let { ImmersiveMode.apply(it) } }
+            }
+            // Keep the platform's content and buttons, including all list,
+            // radio and text listeners. Only their outer frame rotates.
+            val holder = dialog.window?.decorView?.findViewById<ViewGroup>(android.R.id.content)
+            if (holder != null && holder.childCount == 1) {
+                val panel = holder.getChildAt(0)
+                holder.removeView(panel)
+                LuxMenuLayout.showIn(dialog,host,panel,if (page) 0 else 560,
+                    cancelOutside=outside,card=!page)
             }
         }
     }

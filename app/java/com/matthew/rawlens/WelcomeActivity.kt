@@ -126,7 +126,12 @@ class WelcomeActivity : Activity() {
             .edit()
             .putBoolean(KEY_WELCOME_COMPLETE, true)
             .apply()
-        startActivity(Intent(this, MainActivity::class.java))
+        val camera = Intent(this, MainActivity::class.java)
+        if (intent?.action == LuxMigration.OPEN_BACKUP) {
+            camera.action = LuxMigration.OPEN_BACKUP
+            camera.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(camera)
         finish()
     }
 

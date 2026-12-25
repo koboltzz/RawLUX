@@ -5,7 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import com.matthew.rawlens.LuxInputTiming.Sample
 
-class RawLuxDetailFilterTest {
+class RawLux36Test {
     private val t0 = 5_000_000_000_000L
     private fun replay(times: List<Double>): List<Sample> {
         var clock = t0
@@ -61,7 +61,7 @@ class RawLuxDetailFilterTest {
             assertTrue("$n distinct sensor timestamps" in LuxInputTiming.report(t.reversed()))
             assertTrue(X9uBurst.tune(n,2,.6f,true).mu >= X9uBurst.tune(n+1,2,.6f,true).mu)
         }
-        assertTrue("softer lines" in LucidDenoise.SHARP.hint)
-        assertEquals(0, LucidDenoise.SHARP.home)
+        assertTrue("contours" in LucidDenoise.SHARP.hint)
+        assertEquals(15, LucidDenoise.SHARP.home)
     }
 }

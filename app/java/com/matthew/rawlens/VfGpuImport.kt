@@ -281,6 +281,79 @@ internal object VfGpuImport {
      * adaptive preview EV and is untouched. */
     const val RAW_VF_EV_GAIN = 2.0f
 
+    // Photo preview only. In native linear RGGB, use the two green samples
+    // to separate coherent edges from fluctuations. Keep the centre's colour
+    // near boundaries, smooth low-contrast areas and recover a small amount
+    // of achromatic detail only on resolved transitions. No temporal history.
+    private const val LUX_VF = """
+        uniform int u_luxPhoto;
+        float luxL(vec4 v) { return dot(v,vec4(.15,.375,.375,.1)); }
+        // A display-only overlay. No previous frame, readback or separate mask clock.
+        uniform vec4 u_luxPeak; // rgb plus crop factor, zero when disabled
+        float luxMask = 0.;
+        vec2 luxGrad = vec2(0.);
+        // Compare the immediate gradient with contrast over a wider span
+        // along its own normal. Broad ramps can have high absolute contrast.
+        float luxLocalFocus(float span,float curve) {
+            float ratio = (length(luxGrad)+1.55*abs(curve))/max(span,.001);
+            return smoothstep(.436,.66,ratio);
+        }
+        // Clip the contribution of a single hot site. The three parallel
+        // differences must support the same edge in at least two rows/columns.
+        float luxSlope(vec3 d) {
+            vec3 a = abs(d);
+            float mid = max(min(a.x,a.y),min(max(a.x,a.y),a.z));
+            return dot(clamp(d,vec3(-1.6*mid),vec3(1.6*mid)),vec3(.25,.5,.25));
+        }
+        float luxEdge(float l,float r,float t,float b,float tl,float tr,float bl,float br) {
+            float x = luxSlope(vec3(tr-tl,r-l,br-bl));
+            float y = luxSlope(vec3(bl-tl,b-t,br-tr));
+            float avg = (l+r+t+b+tl+tr+bl+br)*.125;
+            // Relative contrast with a read-noise floor. Soft boundary, solid centre.
+            luxGrad = vec2(x,y);
+            float scale = (.010 + .39*avg) * (1. + .45 * max(0.,u_luxPeak.a-1.));
+            return .97*smoothstep(.78,2.1,(x*x+y*y)/(scale*scale));
+        }
+        // RAWR RawPreview defaults, adapted to the normalized RGGB texture.
+        // Weight red-green and blue-green independently and skip clipped sites.
+        float luxGreen(vec4 c) { return .5 * (c.y + c.z); }
+        vec4 luxDiff(vec4 n, float g) {
+            float ng = luxGreen(n);
+            vec2 valid = 1. - step(vec2(.995), max(n.xw,vec2(max(n.y,n.z))));
+            vec2 w = valid / (1. + 8. * abs(ng - g));
+            return vec4(w * (n.xw - ng),w);
+        }
+        vec4 luxVf(vec4 c, vec4 l, vec4 r, vec4 t, vec4 b) {
+            if (max(max(c.x,c.w),max(c.y,c.z)) >= .995) return c;
+            float g = luxGreen(c);
+            vec4 sum = luxDiff(l,g)+luxDiff(r,g)+luxDiff(t,g)+luxDiff(b,g);
+            vec2 stabilised = g + sum.xy / max(sum.zw,vec2(1e-6));
+            vec2 color = mix(c.xw,stabilised,.20 * step(vec2(1e-6),sum.zw));
+            vec4 m = .25 * (l+r+t+b);
+            float y = luxL(c);
+            float avg = luxL(m);
+            float edge = max(abs(luxL(l-r)),abs(luxL(t-b)));
+            // Protect fine structure with coherent contrast in both green
+            // planes. A one-channel colour spike should not trigger sharpening.
+            vec2 dx = l.yz-r.yz, dy = t.yz-b.yz;
+            float agree = max(min(abs(dx.x),abs(dx.y))*step(0.,dx.x*dx.y),
+                              min(abs(dy.x),abs(dy.y))*step(0.,dy.x*dy.y));
+            float floorY = .008 + .12 * max(avg,y);
+            float strong = smoothstep(floorY, 2.5*floorY, edge);
+            float detail = smoothstep(.8*floorY,1.8*floorY,min(edge,agree));
+            vec4 d = c - m;
+            float diff = max(max(abs(d.x),abs(d.w)),max(abs(d.y),abs(d.z)));
+            float smoothArea = (1.0-strong)*(1.0-smoothstep(1.4*floorY,3.8*floorY,diff));
+            float k = clamp((y-avg)*.20/(.001+y),-.045,.045);
+            c.xw = color;
+            vec4 smoothColor = mix(c,m,.80*smoothArea);
+            // Recover only resolved luminance. Retain the chroma smoothing in
+            // the shadows and the original brightness of uniform surfaces.
+            float restore = (y-avg)*.62*smoothArea*detail;
+            return clamp((smoothColor + restore) * (1.0+strong*k),0.,1.);
+        }
+    """
+
     private const val TONEMAP_TAIL_TEMPLATE =
         " VFHP vec3 enc;" +
             " if (u_jpeg == 0) { vec4 bg = b * gains;" +
@@ -434,14 +507,36 @@ internal object VfGpuImport {
      * ESSL 1.00 fragment shader for the CPU/Vulkan RGBA16F path. Color math,
      * sampled values, geometry and dither use highp where available. Lens correction is disabled on the ES2 fallback.
      */
+    private fun peakTail() = TONEMAP_TAIL_TEMPLATE.replace("@OUT@", "fragColor")
+        .replace("enc = photoCube(enc);",
+            "enc = photoCube(enc); if(luxMask>0.) enc=mix(enc,u_luxPeak.rgb,luxMask);")
+
     fun cpuFragmentShader(es3: Boolean = false): String = if (es3) {
         "#version 300 es\n#define VFHP highp\nprecision highp float;\n" +
             "in highp vec2 tex; out vec4 fragColor; uniform highp sampler2D raw; uniform vec4 gains; uniform mat3 color;" +
             AGX_UNIFORMS + LENS_UNIFORMS_COMMON + TONEMAP_HELPERS +
             "\n#define VF_TEX texture\n" + VfToneLut.glsl + "\n" + PhotoLutGl.glsl + "\n" +
             LENS_GAIN_ES3 +
-            "void main() { vec4 b = texture(raw, tex); vec4 bc = b; b *= vfLensGain(tex);" +
-            TONEMAP_TAIL_TEMPLATE.replace("@OUT@", "fragColor")
+            LUX_VF +
+            "void main() { vec4 b = texture(raw, tex); vec4 bc = b;" +
+            " if (u_luxPhoto != 0 || u_luxPeak.a>0.) { vec2 size=vec2(textureSize(raw,0)); vec2 d=(max(size.x,size.y)>1080.?1.5:1.)/size;" +
+            " vec4 l=texture(raw,tex-vec2(d.x,0.)),r=texture(raw,tex+vec2(d.x,0.));" +
+            " vec4 t=texture(raw,tex-vec2(0.,d.y)),v=texture(raw,tex+vec2(0.,d.y));" +
+            " if(u_luxPeak.a>0.) {" +
+            // Shape the support in display pixels, including 1.5x and 2x crops.
+            " vec2 s=clamp(1.48*fwidth(tex),.40*d,1.8*d);" +
+            " luxMask=luxEdge(luxL(l),luxL(r),luxL(t),luxL(v)," +
+            " luxL(texture(raw,tex-s)),luxL(texture(raw,tex+vec2(s.x,-s.y)))," +
+            " luxL(texture(raw,tex+vec2(-s.x,s.y))),luxL(texture(raw,tex+s)));" +
+            // Only confirmed candidates need two more samples. Use explicit
+            // LOD in this divergent block. Geometry follows the same zoom.
+            " if(luxMask>0.) {" +
+            " vec2 outer=3.0*max(s,d)*normalize(luxGrad);" +
+            " float span=abs(luxL(textureLod(raw,tex-outer,0.)-textureLod(raw,tex+outer,0.)));" +
+            " luxMask*=luxLocalFocus(span,luxL(b)-.25*luxL(l+r+t+v)); } }" +
+            " if(u_luxPhoto!=0) b=luxVf(b,l,r,t,v); }" +
+            " b *= vfLensGain(tex);" +
+            peakTail()
     } else {
         "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n" +
             "#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define VFHP highp\n#else\n#define VFHP mediump\n#endif\n" +
@@ -495,11 +590,29 @@ internal object VfGpuImport {
             " if (num <= 0) return 0.0;" +
             " if (num >= dq) return 1.0;" +
             " return float(num) / float(dq); }" +
-            "void main() { highp ivec2 q = u_quadBase + ivec2(floor(tex * vec2(u_frameSize))) * u_step;" +
-            " highp vec4 n = vec4(vfFetchLinear(q, u_chans.x), vfFetchLinear(q, u_chans.y)," +
-            " vfFetchLinear(q, u_chans.z), vfFetchLinear(q, u_chans.w));" +
-            " highp vec4 bf = n;" +
-            " vec4 b = vec4(bf); vec4 bc = b;" +
+            LUX_VF +
+            "vec4 luxQuad(ivec2 cell) {" +
+            " ivec2 q=u_quadBase + clamp(cell,ivec2(0),u_frameSize-ivec2(1))*u_step;" +
+            " return vec4(vfFetchLinear(q,u_chans.x),vfFetchLinear(q,u_chans.y)," +
+            " vfFetchLinear(q,u_chans.z),vfFetchLinear(q,u_chans.w)); }" +
+            "void main() { vec2 pos=tex*vec2(u_frameSize); ivec2 cell=ivec2(floor(pos));" +
+            " vec4 b=luxQuad(cell); vec4 bc=b;" +
+            " if(u_luxPhoto!=0 || u_luxPeak.a>0.) {" +
+            " vec4 l=luxQuad(cell-ivec2(1,0)),r=luxQuad(cell+ivec2(1,0));" +
+            " vec4 t=luxQuad(cell-ivec2(0,1)),d=luxQuad(cell+ivec2(0,1));" +
+            " if(u_luxPeak.a>0.) luxMask=luxEdge(luxL(l),luxL(r),luxL(t),luxL(d)," +
+            " luxL(luxQuad(cell+ivec2(-1,-1))),luxL(luxQuad(cell+ivec2(1,-1)))," +
+            " luxL(luxQuad(cell+ivec2(-1,1))),luxL(luxQuad(cell+ivec2(1,1))));" +
+            " if(luxMask>0.) {" +
+            " ivec2 outer=ivec2(round(3.*normalize(luxGrad)));" +
+            " float span=abs(luxL(luxQuad(cell-outer)-luxQuad(cell+outer)));" +
+            " luxMask*=luxLocalFocus(span,luxL(b)-.25*luxL(l+r+t+d)); }" +
+            " if(u_luxPhoto!=0) { vec2 delta=fract(pos)-.5; vec2 w=abs(delta);" +
+            " vec4 diag=luxQuad(cell+ivec2(sign(delta)));" +
+            " vec4 hor=delta.x<0.?l:r, ver=delta.y<0.?t:d;" +
+            " vec4 correction=luxVf(b,l,r,t,d)-b;" +
+            " b=mix(mix(b,hor,w.x),mix(ver,diag,w.x),w.y);" +
+            " bc=b; b=clamp(b+correction*(1.-w.x)*(1.-w.y),0.,1.); } }" +
             " b *= vfLensGain(tex);" +
-            TONEMAP_TAIL_TEMPLATE.replace("@OUT@", "fragColor")
+            peakTail()
 }

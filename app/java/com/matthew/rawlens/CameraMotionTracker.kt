@@ -36,10 +36,43 @@ internal class CameraMotionTracker(context: Context) : SensorEventListener {
     @Volatile private var running = false
     @Volatile private var filteredMotion = 0f
 
-    fun start(handler: Handler) {
-        if (running || gyroscope == null) return
-        running = sensorManager?.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_GAME, handler)
-            ?: false
+    fun shakeSpeed(nowNs: Long): Float = if (running) recentJitter(nowNs) else 0f
+
+    /** RMS pan/tilt variation around the local mean, in rad/s. Constant
+     * velocity and a steady gyro bias cancel. Use only recent sensor samples. */
+    internal fun recentJitter(nowNs: Long): Float = synchronized(samples) {
+        val latest = samples.lastOrNull()?.timestampNanos ?: return@synchronized 0f
+        if (nowNs-latest !in 0L..160_000_000L) return@synchronized 0f
+        var sx = 0.0
+        var sy = 0.0
+        var sumSquares = 0.0
+        var n = 0
+        var oldest = latest
+        for (i in samples.lastIndex downTo 0) {
+            val s = samples[i]
+            if (latest-s.timestampNanos > 300_000_000L) break
+            if (!s.x.isFinite() || !s.y.isFinite()) continue
+            val x = s.x.toDouble()
+            val y = s.y.toDouble()
+            sx += x
+            sy += y
+            sumSquares += x*x+y*y
+            n++
+            oldest = s.timestampNanos
+        }
+        if (n < 5 || latest-oldest < 150_000_000L) 0f
+        else sqrt(((sumSquares-(sx*sx+sy*sy)/n)/n).coerceAtLeast(0.0)).toFloat()
+    }
+
+    private var highRate = false
+    fun start(handler: Handler, precision: Boolean = false) {
+        if (gyroscope == null || (running && highRate == precision)) return
+        val next = if (precision) 5_000 else SensorManager.SENSOR_DELAY_GAME
+        if (running) sensorManager?.unregisterListener(this)
+        running = sensorManager?.registerListener(this, gyroscope, next, handler) == true
+        highRate = precision && running
+        if (precision && !running)
+            running = sensorManager?.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_GAME, handler) == true
     }
 
     fun stop() {

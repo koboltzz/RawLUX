@@ -8,8 +8,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
 /** Retains each controller's GL thread while serializing allocation peaks across activities. */
-internal class PhotoDevelopmentExecutor(queueSlots: Int) : ThreadPoolExecutor(
-    1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(queueSlots)
+internal class PhotoDevelopmentExecutor(queueSlots: Int, diskJobs: Boolean = false) : ThreadPoolExecutor(
+    1, 1, 0L, TimeUnit.MILLISECONDS,
+    // The controller admits file jobs by byte reservations. The ImageReader and
+    // save-slot gates still bound tasks retaining camera planes.
+    if (diskJobs) java.util.concurrent.LinkedBlockingQueue<Runnable>()
+    else ArrayBlockingQueue<Runnable>(queueSlots)
 ) {
     override fun beforeExecute(thread: Thread, task: Runnable) {
         super.beforeExecute(thread, task)

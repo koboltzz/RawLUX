@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RawLUX LK-R capture settings
+// RawLens Lucid R3
 package com.matthew.rawlens
 
 import kotlin.math.log2
@@ -8,10 +8,6 @@ internal object Lucid {
     const val COLOR = "lucid_color_final"
     const val DEFAULT_COLOR = 100
     const val SHORT_S = "lucid_s_three"
-    const val MAX_FRAMES = 48
-
-    fun canQueue(inUse: Int, next: Int) = next > 0 && inUse >= 0 &&
-        (inUse == 0 || next <= MAX_FRAMES - inUse)
 
     fun chroma(iso: Int?, slider: Int): Float {
         if (iso == null || iso <= 400) return 0f

@@ -114,6 +114,10 @@ data class MfsrSettings(
      * so the two controls can never disagree when the engine changes.
      */
     val superResolution2x: Boolean get() = if (engine == MfsrEngine.LKR) lkrFullRes else mfsrFullRes
+    internal fun nextLkrOutputOnly(next: MfsrSettings): Boolean =
+        isOn(MfsrEngine.LKR) && (next == copy(lkrZoom = next.lkrZoom) ||
+            next == withSuperResolution2x(next.lkrFullRes).copy(lkrZoom = next.lkrZoom))
+
     fun withSuperResolution2x(on: Boolean): MfsrSettings = copy(mfsrFullRes = on, lkrFullRes = on)
 
     /** Quick-tile / status label of the active engine. */

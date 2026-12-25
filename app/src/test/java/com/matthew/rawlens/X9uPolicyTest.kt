@@ -33,18 +33,16 @@ class X9uPolicyTest {
         assertEquals(1,X9uPolicy.workers(true,0,8,high,2,6))
     }
     @Test fun admissionAndReaderBackpressure() {
-        val input = MergeMemoryBudget.stagedBurstBytes(4096L*3072,6)
-        val ram = 1100L * X9uPolicy.MIB
-        val disk = 2500L * X9uPolicy.MIB
-        val limit = X9uPolicy.limit(1,ram,disk,input)
-        assertEquals(8,limit)
-        assertEquals(1,X9uPolicy.limit(1,ram/2,disk,input))
-        assertEquals(2,X9uPolicy.limit(2,ram,input,input))
-        assertEquals(8,X9uPolicy.limit(30,ram,input,input))
-        assertEquals(3,X9uPolicy.limit(3,null,disk,input))
-        for (n in 0..7) assertTrue(CaptureQueueCapacity.acceptsMerge(n,0,6,10,4,limit))
-        assertFalse(CaptureQueueCapacity.acceptsMerge(8,0,6,10,4,limit))
-        assertFalse(CaptureQueueCapacity.acceptsMerge(3,1,6,10,4,limit))
+        val space = LuxSpace()
+        val cost = LuxSpace.Cost(90,40)
+        val saving = space.reserve(cost,true)
+        val fallback = space.reserve(cost,true)
+        assertFalse(fallback.compress)
+        assertFalse(space.fits(X9uPolicy.RESERVE+1024,cost,1))
+        saving.done()
+        fallback.done()
+        assertTrue(CaptureQueueCapacity.acceptsMerge(125,0,6,10,4,Int.MAX_VALUE))
+        assertFalse(CaptureQueueCapacity.acceptsMerge(125,1,6,10,4,Int.MAX_VALUE))
     }
     @Test fun eightSixFrameJobsDrainInOrderAfterShutdown() {
         val dir=Files.createTempDirectory("x9u").toFile()

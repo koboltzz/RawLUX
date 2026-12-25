@@ -12,18 +12,19 @@ internal fun sharpMergeProvenance(
     referenceSelection: String,
     dialMark: String? = null,
     requested: Int = selectedCount,
-    autoFrom: LkrHdrMode? = null
+    autoFrom: LkrHdrMode? = null,
+    diagnostics: Boolean = true
 ): MergeProvenance {
     val lkr = settings.engine == MfsrEngine.LKR
     val ref = merged.refMetadata
     val details = buildString {
         append("- Burst setting: $requested\n")
-        if (autoFrom != null) append("- Auto Highlights only from ${autoFrom.label} at ISO ${LuxAutoBracket.ISO}+\n")
+        if (autoFrom != null) append("- Auto Highlight · saved preset ${autoFrom.label}\n")
         if (dialMark != null) append("- Capture dial: $dialMark\n")
         append("- Output: ${merged.width}x${merged.height}\n")
         if (lkr) {
             append("- Merge: LK-R (Lucas-Kanade Reloaded)\n")
-            append("- EV preset setting: ${settings.lkrHdr.label} (see measured exposures below)\n")
+            if (autoFrom == null) append("- EV preset setting: ${settings.lkrHdr.label} (see measured exposures below)\n")
             append("- Zoom: ${settings.lkrZoom.factor}x\n")
             append("- Reconstruction scale: ${if (settings.lkrZoom == LkrZoom.X1 && !settings.lkrFullRes) 1 else 2}x\n")
             ref.focusDistanceM?.takeIf { it.isFinite() && it > 0f }?.let {
@@ -41,22 +42,24 @@ internal fun sharpMergeProvenance(
         append("\nBase Frame Selection:\n- Selection method: $referenceSelection\n")
         val index = frames.indexOfFirst { it.timestampNanos == ref.timestampNanos }
         append("- Reference: ${if (index >= 0) "frame ${index + 1} of ${frames.size}" else "unknown"}\n")
-        if (lkr) append("- " + LuxInputTiming.from(frames).replace("\n", "\n- ") + "\n")
-        val first = frames.minOfOrNull { it.timestampNanos } ?: 0L
-        append("\nFrames (merge input order):\n")
-        frames.forEachIndexed { i, frame ->
-            val exposure = frame.exposureTimeNanos?.takeIf { it > 0 }
-                ?.let { String.format(Locale.US, "%.3f ms", it / 1e6) } ?: "? ms"
-            append("- F${i + 1}: $exposure, ISO ${frame.sensitivityIso ?: "?"}")
-            if (i == index) append(" (reference)")
-            if (lkr && first > 0 && frame.timestampNanos >= first) {
-                val offset = (frame.timestampNanos - first) / 1e6
-                append(String.format(Locale.US, " [start +%.3f ms]", offset))
+        if (lkr && diagnostics) append("- " + LuxInputTiming.from(frames).replace("\n", "\n- ") + "\n")
+        if (diagnostics) {
+            val first = frames.minOfOrNull { it.timestampNanos } ?: 0L
+            append("\nFrames (merge input order):\n")
+            frames.forEachIndexed { i, frame ->
+                val exposure = frame.exposureTimeNanos?.takeIf { it > 0 }
+                    ?.let { String.format(Locale.US, "%.3f ms", it / 1e6) } ?: "? ms"
+                append("- F${i + 1}: $exposure, ISO ${frame.sensitivityIso ?: "?"}")
+                if (i == index) append(" (reference)")
+                if (lkr && first > 0 && frame.timestampNanos >= first) {
+                    val offset = (frame.timestampNanos - first) / 1e6
+                    append(String.format(Locale.US, " [start +%.3f ms]", offset))
+                }
+                append('\n')
             }
-            append('\n')
+            append("\nTIMINGS\n- Merge: ${merged.mergeMs} ms\n")
+            append(merged.mergeDetails)
         }
-        append("\nTIMINGS\n- Merge: ${merged.mergeMs} ms\n")
-        append(merged.mergeDetails)
         append("- Source dimensions: ${ref.imageWidth}x${ref.imageHeight}\n")
         append("- Reference frame: ${ref.frameNumber}\n")
     }

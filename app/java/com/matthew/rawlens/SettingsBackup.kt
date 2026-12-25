@@ -29,7 +29,11 @@ object SettingsBackup {
         DngMetadataOverrideStore.PREFS_NAME,
         ProgramAeProfileStore.PREFS_NAME,
         VendorKeyStore.PREFS_NAME,
-        VirtualLensStore.PREFS_NAME
+        VirtualLensStore.PREFS_NAME,
+        RawSizePreferenceStore.PREFS_NAME, RawFormatPreferenceStore.PREFS_NAME,
+        "rawlens_extended_shutter", "oppo_native_fullres", "qualcomm_quad_res",
+        "xiaomi_ultra_raw50", "raw_reader_usage", "photo_lut", "encoded_video_monitor",
+        "offline_merge_export", "develop_queue_look"
     )
 
     /** Deterministic export of [stores] (store name to its `SharedPreferences.all`). */

@@ -4,7 +4,7 @@ package com.matthew.rawlens
 import org.junit.Assert.*
 import org.junit.Test
 
-class RawLuxLumaTest {
+class RawLux33Test {
     private val high = 3072L * X9uPolicy.MIB
 
     @Test fun shortBurstPrefersThreeWorkersEvenOnASmallerCpuSet() {
@@ -40,7 +40,12 @@ class RawLuxLumaTest {
         assertTrue(p.description(2,2,2).contains("tile count"))
         assertTrue(p.description(1,2,130).contains("solver memory limit + GPU context limit"))
         assertFalse(p.description(3,3,130).contains("Auto"))
-        assertEquals(17,LkrBridge.STATS_SIZE)
+        assertEquals(17,LkrBridge.STAT_TILE_RESCUES)
+        assertEquals(18,LkrBridge.STAT_RANGE_RESCUES)
+        assertEquals(19,LkrBridge.STAT_MOVED_WINDOWS)
+        assertEquals(20,LkrBridge.STAT_CLIPPED_WINDOWS)
+        assertEquals(24,LkrBridge.STAT_SCENE_BIAS)
+        assertEquals(25,LkrBridge.STATS_SIZE)
     }
 
     @Test fun timingRequiresAnIsolatedMerge() {

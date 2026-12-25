@@ -111,7 +111,11 @@ data class RawVfStats(
     /** Adaptive preview EV applied by the JPEG tonemap (0 in RAW mode). */
     val exposureEv: Float = 0f,
     /** Engine override selected by tapping the RAW VF debug overlay. */
-    val engine: VfEngineMode = VfEngineMode.AUTO
+    val engine: VfEngineMode = VfEngineMode.AUTO,
+    val sensorFormat: String = "",
+    val displaySize: String = "",
+    val inputFps: Float = 0f,
+    val peakOnFrame: Boolean = false
 )
 
 /**
@@ -190,6 +194,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         // slice of the plane buffer, valid while the lease holds the image open.
         var planeBytes: java.nio.ByteBuffer? = null
         var planeByteCount: Int = 0
+        var trackingPlane: ByteBuffer? = null
+        var trackingStride = 0
         var width = 0
         var height = 0
         var left = 0
@@ -239,13 +245,15 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     }
 
     private class Frame : FrameState {
-        // Sized from the sampler contract (square worst case): buffer and validator
-        // can never disagree about the maximum extent.
-        // GPU-only sessions never use CPU pixels. Keep the same fallback capacity,
-        // but avoid retaining three unused 4.45 MiB direct buffers at startup.
-        val pixels: ByteBuffer by lazy {
-            ByteBuffer.allocateDirect(VfCpuNeon.MAX_EDGE * VfCpuNeon.MAX_EDGE * 8)
-                .order(ByteOrder.nativeOrder())
+        // A frame owns its CPU samples through the GL upload. Allocate only
+        // the needed rectangle. Reuse the most recently returned slot first.
+        lateinit var pixels: ByteBuffer
+        var offerMs = 0L
+        fun reserve(bytes: Int) {
+            if (!::pixels.isInitialized || pixels.capacity() < bytes)
+                pixels = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
+            pixels.clear()
+            pixels.limit(bytes)
         }
         var width = 0
         var height = 0
@@ -478,6 +486,23 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
      * is never mutated, the cap applies in offer(). Any thread.
      */
     @Volatile private var powerSave = false
+    @Volatile private var appSaver = false
+
+    @Volatile private var comparing = false
+    internal val nativePreviewAvailable get() = glEs3 && LuxPreviewNative.available
+    @Volatile internal var previewCropForMenu: Rect? = null
+        private set
+
+    /** RawLUX's photo switch. Keep recording, merge and system caps. */
+    internal fun setLuxSaver(value: Boolean, testing: Boolean = false) {
+        if (value == appSaver && testing == comparing) return
+        appSaver = value
+        comparing = testing
+        schedulePresentResize()
+    }
+
+    private fun renderEdge(edge: Int) = LuxPreviewDetail.renderEdge(
+        edge, appSaver || comparing, recordMode || powerSave || mergeLight)
     @Volatile private var mergeLight = false
     private var savedLongEdge = VfResolution.MAX
     /**
@@ -503,6 +528,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     // Debug-overlay stats: written on camera + GL threads, read on camera handler.
     @Volatile private var statRawWidth = 0
     @Volatile private var statRawHeight = 0
+    @Volatile private var statFormat = ""
+    @Volatile private var statDisplay = ""
     @Volatile private var statVfWidth = 0
     @Volatile private var statVfHeight = 0
     @Volatile private var statFps = 0f
@@ -580,6 +607,26 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     private var gpuQuadBaseLoc = -1
     private var gpuFrameSizeLoc = -1
     private var gpuStepLoc = -1
+    private val inputCadence = LuxPreviewDetail.Cadence()
+    private var boundPeak = false // GL worker
+    @Volatile private var statPeak = false
+    private var luxPeakLoc = -1
+    private var gpuLuxPeakLoc = -1
+    @Volatile internal var peakColor = 0
+    internal val inlinePeaking get() = glEs3 && peakColor != 0 && !recordMode
+
+    private fun bindPeak(location: Int) {
+        boundPeak = false
+        if (location < 0) return
+        val argb = if (recordMode || MergeGpuQuiet.active || mergeLight) 0 else peakColor
+        android.opengl.GLES20.glUniform4f(location,
+            ((argb ushr 16) and 255) / 255f, ((argb ushr 8) and 255) / 255f,
+            (argb and 255) / 255f, if (argb == 0) 0f else previewZoom)
+        boundPeak = argb != 0
+    }
+    private var luxPhotoLoc = -1
+    private var gpuLuxPhotoLoc = -1
+    private fun photoDetail() = if (!recordMode && !powerSave && !mergeLight && !MergeGpuQuiet.active) 1 else 0
     private var gpuChansLoc = -1
     private var gpuBlackQLoc = -1
     private var gpuDenQLoc = -1
@@ -655,6 +702,50 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     private val vertices = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
     private val coordinates = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    @Volatile internal var previewZoom = 1f
+        private set
+    internal fun setPreviewScale(factor: Float) {
+        previewZoom = factor.coerceIn(1f, 2f)
+    }
+    private var coordinateZoom = 1f
+    @Volatile internal var steadyEnabled = false
+    @Volatile internal var steadyRearLens = false
+    @Volatile internal var steadyEquivalent = 0f
+    @Volatile internal var displayedWindow = LuxWindow.FULL
+        private set
+    @Volatile internal var steadyCostUs = 0L
+        private set
+    private var steadyTracker: LuxSteadyPreview? = null // GL thread only
+    private var coordinateWindow = LuxWindow.FULL
+
+    private fun wantsSteady() = steadyEnabled && steadyRearLens && !recordMode && !comparing
+
+    private fun steadyWindow(frame: Frame, zoom: Float): LuxWindow {
+        // Packed RAW10/12/14 and unpacked Bayer all arrive in canonical RGGB order.
+        if (!wantsSteady() || !frame.halfOutput) {
+            steadyTracker?.reset()
+            return LuxWindow.FULL
+        }
+        val tracker = steadyTracker ?: LuxSteadyPreview().also { steadyTracker = it }
+        val start = System.nanoTime()
+        val crop = tracker.update(frame.pixels,frame.width,frame.height,frame.timestamp,frame.epoch,zoom,steadyEquivalent)
+        steadyCostUs = (System.nanoTime() - start) / 1000L
+        return crop
+    }
+    private fun steadyGpuWindow(frame: GpuFrame, zoom: Float): LuxWindow {
+        if (!wantsSteady() || frame.trackingPlane == null) {
+            steadyTracker?.reset()
+            return LuxWindow.FULL
+        }
+        val tracker = steadyTracker ?: LuxSteadyPreview().also { steadyTracker = it }
+        val start = System.nanoTime()
+        val crop = tracker.updatePlane(frame.trackingPlane, frame.trackingStride, frame.left, frame.top,
+            frame.step, frame.channels, frame.levels, frame.white, frame.width, frame.height,
+            frame.timestamp, frame.epoch, zoom, steadyEquivalent)
+        steadyCostUs = (System.nanoTime() - start) / 1000L
+        return crop
+    }
+    private val previewLoad = LuxPreviewDetail.Load()
     private var coordinateRotation = Int.MIN_VALUE
     private var coordinateMirrored = false
     private var presentBufferWidth = 0
@@ -664,7 +755,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     private val resizePresent = Runnable {
         if (width > 0 && height > 0) {
             val edge = VfResolution.effectiveEdge(targetLongEdge, recordMode, powerSave, mergeLight)
-            val size = VfPresentSize.forLayout(width, height, edge)
+            val displayEdge = LuxPreviewDetail.presentEdge(renderEdge(edge), !previewLoad.available(SystemClock.elapsedRealtime()), appSaver)
+            val size = VfPresentSize.forLayout(width, height, displayEdge)
             if (size.width != presentBufferWidth || size.height != presentBufferHeight) {
                 presentBufferWidth = size.width
                 presentBufferHeight = size.height
@@ -673,6 +765,23 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             }
         }
     }
+
+    // Avoid repeated allocations on slow devices. GL worker only.
+    private fun noteDetailCost(width: Int, height: Int, start: Long, extraMs: Long = 0) {
+        statVfWidth = width
+        statVfHeight = height
+        val now = SystemClock.elapsedRealtime()
+        val wasAvailable = previewLoad.available(now)
+        val high = maxOf(width, height) > VfResolution.MAX
+        previewLoad.drawn(now, maxOf(now - start, extraMs), high)
+        if (wasAvailable && !previewLoad.available(now)) {
+            schedulePresentResize()
+            removeCallbacks(retryPreview)
+            postDelayed(retryPreview, 10_100L)
+        }
+    }
+
+    private val retryPreview = Runnable { resizePresent.run() }
 
     private fun schedulePresentResize() {
         removeCallbacks(resizePresent)
@@ -740,26 +849,32 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         invalidateSession()
         super.onDetachedFromWindow()
     }
-    override fun dispose() { removeCallbacks(resizePresent); invalidateSession(); MemoryLeakDiagnostics.sampleAsync("raw-vf-disposed"); worker.post { worker.removeCallbacks(vulkanRecoverRunnable); releaseGl(); thread.quitSafely() } }
+    override fun dispose() { removeCallbacks(retryPreview); removeCallbacks(resizePresent); invalidateSession(); MemoryLeakDiagnostics.sampleAsync("raw-vf-disposed"); worker.post { worker.removeCallbacks(vulkanRecoverRunnable); releaseGl(); thread.quitSafely() } }
 
     override fun invalidateSession() {
         // A queued draw that never runs (dispose) must not pin the idle gate.
         vfWorkOutstanding = false
         synchronized(lock) {
             epoch++
-            pending?.let(free::addLast)
+            displayedWindow = LuxWindow.FULL
+            pending?.let(free::addFirst)
             pending = null
             gpuPending?.close()
             gpuPending = null
             lastSample = 0
+            inputCadence.reset()
+            statPeak = false
             lastDisplayed = 0
             frameIntervalCount = 0
             lastRenderedTimestamp = 0L
             copyAccumMs = 0f
             copySamples = 0
         }
+        statFormat = ""
+        statDisplay = ""
         statRawWidth = 0
         statRawHeight = 0
+        previewCropForMenu = null
         statVfWidth = 0
         statVfHeight = 0
         statFps = 0f
@@ -818,7 +933,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         // and device persist and are re-imported on demand.
         worker.post {
             try {
-                VfVulkan.resetNative()
+                if (VfVulkan.available) VfVulkan.resetNative()
             } catch (_: Exception) {
                 // Best effort: native state rebuilds on next use.
             }
@@ -844,7 +959,11 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             gpu = statGpuPath,
             jpeg = renderJpeg,
             exposureEv = previewExposureEv,
-            engine = engineMode
+            engine = engineMode,
+            sensorFormat = statFormat,
+            inputFps = if (active) inputCadence.fps else 0f,
+            peakOnFrame = active && statPeak,
+            displaySize = statDisplay
         )
     }
 
@@ -1004,13 +1123,15 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         val now = SystemClock.elapsedRealtime()
         if (!hasSurface || now < retryAfterMs) return
         synchronized(lock) {
+            // Delivered camera timestamps before app-side pacing or drops.
+            inputCadence.frame(image.timestamp)
             if (now - lastSample < sampleIntervalMs) return
             lastSample = now
         }
-        MemoryLeakDiagnostics.vfFrame()
+        if (MemoryLeakDiagnostics.collecting) MemoryLeakDiagnostics.vfFrame()
         // PSS reads every frame would cost milliseconds at 30 fps; one sample per 30 s of
         // live preview is enough to attribute growth to the viewfinder in a session log.
-        if (now >= memSampleNextMs) {
+        if (MemoryLeakDiagnostics.collecting && now >= memSampleNextMs) {
             memSampleNextMs = now + MemoryLeakDiagnostics.PERIODIC_INTERVAL_MS
             // Debug.getMemoryInfo takes 30-80 ms: on the camera thread it dropped a VF frame
             // every 30 s. Sample on a background thread instead.
@@ -1029,14 +1150,29 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             }
             val packed = PackedRawFormat.ofInt(image.format)
             if (packed == null && (plane.rowStride <= 0 || plane.pixelStride <= 0)) return
-            val buffer = if (packed == null) plane.buffer else
-                packedPreview.unpack(plane.buffer, image.width, image.height, plane.rowStride, packed)
+            // Camera thread only. Resolve a full Bayer plane at most once,
+            // and only if metering, WB, diagnostics or the fallback needs it.
+            val source = plane.buffer
+            val unpacked = lazy(LazyThreadSafetyMode.NONE) {
+                if (packed == null) source else
+                    packedPreview.unpack(source, image.width, image.height, plane.rowStride, packed)
+            }
+            val buffer by unpacked
             val rowStride = if (packed == null) plane.rowStride else image.width * 2
             val pixelStride = if (packed == null) plane.pixelStride else 2
             val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             val crop = LapisRootSession.previewCrop(c, result?.get(CaptureResult.SCALER_CROP_REGION) ?: active, image.width, image.height)
-            val longEdge = VfResolution.effectiveEdge(targetLongEdge, recordMode, powerSave, mergeLight)
-            val gpuGeo = RawPreviewGeometry.quadGeometry(image.width, image.height, crop, longEdge)
+            val meterEdge = VfResolution.effectiveEdge(targetLongEdge, recordMode, powerSave, mergeLight)
+            val longEdge = renderEdge(meterEdge)
+            val meterGeo = RawPreviewGeometry.quadGeometry(image.width, image.height, crop, meterEdge)
+            if (crop != previewCropForMenu) previewCropForMenu = crop?.let { Rect(it) }
+            statFormat = packed?.name ?: "RAW_SENSOR"
+            val detail = photoDetail() != 0 &&
+                previewLoad.available(SystemClock.elapsedRealtime())
+            val saving = appSaver && longEdge == VfResolution.MAX && detail
+            val linearEdge = LuxPreviewDetail.linearEdge(image.width, image.height, longEdge, detail && !saving)
+            val gpuGeo = if (linearEdge == meterEdge) meterGeo else
+                RawPreviewGeometry.quadGeometry(image.width, image.height, crop, linearEdge)
             statRawWidth = image.width
             statRawHeight = image.height
             statStarved = false
@@ -1131,22 +1267,28 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             }
             // Coarse 2 Hz statistic on the user geometry; the grid stride
             // adapts, so the CPU cap below does not skew it.
-            updatePreviewExposure(buffer, rowStride, pixelStride, gpuGeo.left, gpuGeo.top, gpuGeo.width, gpuGeo.height, gpuGeo.step, levels, white, now, lensSnap)
-            // Each path samples its own geometry: the GPU renders the full
-            // user setting, the NEON fallback caps at CPU_MAX so it holds
-            // 30 fps instead of crawling at ~3 fps on 1080. The overlay stats
-            // track whichever path actually rendered this offer.
+            updatePreviewExposure(unpacked, rowStride, pixelStride, meterGeo.left, meterGeo.top, meterGeo.width, meterGeo.height, meterGeo.step, levels, white, now, lensSnap)
+            // The original NEON sampler remains available if the dense path
+            // fails. After sustained load prefer the middle grid before 640.
+            // Packed RAW10/12/14 never uses the zero-copy hardware-buffer tier.
+            // Use the full cell grid on that route as well as after an import failure.
+            val nativeGeo = gpuGeo.takeIf {
+                (LuxPreviewDetail.nativeCells(it, detail && longEdge == VfResolution.MAX, pixelStride, glEs3) ||
+                    LuxPreviewDetail.appSaverCells(it, saving, pixelStride, glEs3)) &&
+                    LuxPreviewNative.available
+            }
+            val fallbackEdge = if (longEdge == VfResolution.MAX && photoDetail() != 0 &&
+                glEs3 && !previewLoad.available(now) && statFrameMs < 24f)
+                VfResolution.MAX else minOf(longEdge, VfResolution.CPU_MAX)
             when (if (packed != null) VfEngineMode.CPU else engineMode) {
                 VfEngineMode.CPU -> {
                     val geo = RawPreviewGeometry.quadGeometry(
-                        image.width, image.height, crop, minOf(longEdge, VfResolution.CPU_MAX))
-                    statVfWidth = geo.width
-                    statVfHeight = geo.height
-                    offerCpu(buffer, rowStride, pixelStride, c, result, now, geo.left, geo.top, geo.width, geo.height, geo.step, channels, levels, white, lensSnap)
+                        image.width, image.height, crop, fallbackEdge)
+                    offerCpu(unpacked, rowStride, pixelStride, c, result, now, geo, nativeGeo, channels, levels, white, lensSnap,
+                        source.takeIf { packed == PackedRawFormat.RAW10 && !unpacked.isInitialized() &&
+                            image.width % 4 == 0 && plane.rowStride >= image.width * 5 / 4 }, plane.rowStride)
                 }
                 VfEngineMode.GPU -> {
-                    statVfWidth = gpuGeo.width
-                    statVfHeight = gpuGeo.height
                     // Forced GPU never falls back: a dead zero-copy path shows as
                     // starved so the overlay A/B comparison stays honest.
                     offerGpu(image, plane, c, result, now, gpuGeo.left, gpuGeo.top, gpuGeo.width, gpuGeo.height, gpuGeo.step, channels, levels, white, lensSnap)
@@ -1155,14 +1297,10 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                     // BGU modes never reach the legacy engine (the controller
                     // maps them); treat as AUTO defensively so the when
                     // stays total.
-                    statVfWidth = gpuGeo.width
-                    statVfHeight = gpuGeo.height
                     if (offerGpu(image, plane, c, result, now, gpuGeo.left, gpuGeo.top, gpuGeo.width, gpuGeo.height, gpuGeo.step, channels, levels, white, lensSnap)) return
                     val geo = RawPreviewGeometry.quadGeometry(
-                        image.width, image.height, crop, minOf(longEdge, VfResolution.CPU_MAX))
-                    statVfWidth = geo.width
-                    statVfHeight = geo.height
-                    offerCpu(buffer, rowStride, pixelStride, c, result, now, geo.left, geo.top, geo.width, geo.height, geo.step, channels, levels, white, lensSnap)
+                        image.width, image.height, crop, fallbackEdge)
+                    offerCpu(unpacked, rowStride, pixelStride, c, result, now, geo, nativeGeo, channels, levels, white, lensSnap)
                 }
             }
         } catch (failure: Exception) {
@@ -1474,6 +1612,12 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         try {
             frame.width = width
             runCatching {
+                if (wantsSteady() && plane.pixelStride == 2) {
+                    // A final row may omit padding. Keep the actual limit, independent
+                    // of whether the plane qualifies for a Vulkan copy.
+                    frame.trackingStride = plane.rowStride
+                    frame.trackingPlane = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
+                }
                 val bytes = (plane.rowStride.toLong() * image.height).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 if (bytes > 0 && bytes <= plane.buffer.remaining()) {
                     val view = plane.buffer.duplicate()
@@ -1500,7 +1644,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             synchronized(lock) {
                 frame.epoch = epoch
                 // Only one path renders: a GPU frame supersedes any queued CPU frame.
-                pending?.let(free::addLast)
+                pending?.let(free::addFirst)
                 pending = null
                 gpuPending?.close()
                 gpuPending = frame
@@ -1517,13 +1661,15 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
 
     /** NEON CPU fallback: native-sampled superpixel; lens shading stays in-shader. */
     private fun offerCpu(
-        buffer: ByteBuffer, rowStride: Int, pixelStride: Int, c: CameraCharacteristics, result: CaptureResult?,
-        now: Long, left: Int, top: Int, width: Int, height: Int, step: Int,
-        channels: IntArray, levels: FloatArray, white: Float, lens: VfLensSnapshot
+        unpacked: Lazy<ByteBuffer>, rowStride: Int, pixelStride: Int, c: CameraCharacteristics, result: CaptureResult?,
+        now: Long, economy: VfQuadGeometry, detail: VfQuadGeometry?,
+        channels: IntArray, levels: FloatArray, white: Float, lens: VfLensSnapshot,
+        packed10: ByteBuffer? = null, packedStride: Int = 0
     ) {
+        val buffer by unpacked
         val frame = synchronized(lock) {
             // Replace pending before borrowing: a slow renderer never builds a queue.
-            pending?.let(free::addLast)
+            pending?.let(free::addFirst)
             pending = null
             // A CPU frame supersedes any queued GPU frame: only one path renders.
             gpuPending?.close()
@@ -1532,30 +1678,42 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             free.removeFirst().also { it.epoch = epoch }
         }
         try {
-            frame.width = width
-            frame.height = height
-            frame.pixels.clear()
             frame.halfOutput = glEs3
             val copyStartedNs = System.nanoTime()
-            VfCpuNeon.copy(buffer, rowStride, pixelStride, left, top,
-                width, height, step, channels, levels, white, frame.pixels, halfOutput = frame.halfOutput)
+            val detailed = if (detail != null && frame.halfOutput) {
+                try {
+                    frame.reserve(detail.width * detail.height * 8)
+                    (packed10 != null && LuxPreviewNative.copy10(packed10, packedStride, detail,
+                        channels, levels, white, frame.pixels)) ||
+                        LuxPreviewNative.copy(buffer, rowStride, detail, channels, levels, white, frame.pixels)
+                } catch (_: OutOfMemoryError) { false }
+            } else false
+            val (left, top, width, height, step) = if (detailed) checkNotNull(detail) else economy
+            frame.width = width
+            frame.height = height
+            if (!detailed) {
+                frame.reserve(width * height * (if (frame.halfOutput) 8 else 4))
+                VfCpuNeon.copy(buffer, rowStride, pixelStride, left, top,
+                    width, height, step, channels, levels, white, frame.pixels, halfOutput = frame.halfOutput)
+            }
+            frame.offerMs = SystemClock.elapsedRealtime() - now
             noteNeonSample(copyStartedNs, width, height)
             snapshotRenderState(c, result, channels, frame, now)
             frame.applyLens(lens, left, top, step)
             frame.timestamp = now
             // Leave camera-handler time for metadata, shutter and timeout callbacks on
             // slower devices. Rendering stays latest-only instead of building latency.
-            noteSampleCost(now)
+            noteSampleCost(now, densePhoto = detailed && photoDetail() != 0)
             synchronized(lock) {
-                if (frame.epoch != epoch) { free.addLast(frame); return }
-                pending?.let(free::addLast)
+                if (frame.epoch != epoch) { free.addFirst(frame); return }
+                pending?.let(free::addFirst)
                 pending = frame
             }
             worker.removeCallbacks(draw)
             worker.post(draw)
             vfWorkOutstanding = true
         } catch (failure: Exception) {
-            synchronized(lock) { free.addLast(frame) }
+            synchronized(lock) { free.addFirst(frame) }
             throw failure
         }
     }
@@ -1592,7 +1750,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
      * offered frame so pans glide instead of stepping. Camera thread only.
      */
     private fun updatePreviewExposure(
-        buffer: ByteBuffer, rowStride: Int, pixelStride: Int, left: Int, top: Int, width: Int, height: Int, step: Int,
+        unpacked: Lazy<ByteBuffer>, rowStride: Int, pixelStride: Int, left: Int, top: Int, width: Int, height: Int, step: Int,
         levels: FloatArray, white: Float, now: Long, lens: VfLensSnapshot = VfLensSnapshot.IDENTITY
     ) {
         val strength = previewExposureStrength
@@ -1615,7 +1773,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             focusY = previewFocusY
         ).bounded()
         val correction = VfGpuImport.estimatePreviewCorrectionEv(
-            buffer, rowStride, pixelStride,
+            unpacked.value, rowStride, pixelStride,
             left, top, width, height, step, levels, white, previewEvScratch,
             weights = previewEvWeightScratch,
             lens = lens.model, pattern = lens.pattern, tuning = tuning
@@ -1759,7 +1917,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     }
 
     /** Shared camera-thread cost accounting driving the debug overlay and throttle. */
-    private fun noteSampleCost(now: Long, throttleCpuCopy: Boolean = true) {
+    private fun noteSampleCost(now: Long, throttleCpuCopy: Boolean = true, densePhoto: Boolean = false) {
         val costMs = (SystemClock.elapsedRealtime() - now).toFloat()
         if (costMs >= 34f && now - lastSlowOfferLogMs >= 1000L) {
             lastSlowOfferLogMs = now
@@ -1774,11 +1932,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         } else if (statFrameMs == 0f) {
             statFrameMs = costMs
         }
-        // 30 Hz budget: floor sits just under the 33.3 ms camera period so a
-        // 30 fps stream locks every frame; back off only when the copy itself
-        // exceeds it. Previously max(34, copy*2) capped at ~15-25 fps.
-        // Record/power-save modes raise the floor (never lowered here).
-        sampleIntervalMs = if (throttleCpuCopy) max(minSampleIntervalMs, (SystemClock.elapsedRealtime() - now) * 2)
+        sampleIntervalMs = if (throttleCpuCopy)
+            LuxPreviewDetail.interval(minSampleIntervalMs, costMs.toLong(), densePhoto)
         else minSampleIntervalMs
     }
 
@@ -1813,6 +1968,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         statGlActive = true
         statStarved = false
         statGpuPath = gpu
+        statPeak = boundPeak
         // Field telemetry for fps-drop diagnosis: rendered cadence next to the
         // camera's own interval separates app-side drops from a slow sensor
         // (long night exposures deliver <30 fps no viewfinder can exceed).
@@ -1879,6 +2035,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         glUniform2i(quadBaseLoc, state.quadLeft, state.quadTop)
         glUniform2i(frameSizeLoc, width, height)
         glUniform1i(stepLoc, state.quadStep)
+        if (luxPhotoLoc >= 0) glUniform1i(luxPhotoLoc, photoDetail())
+        bindPeak(luxPeakLoc)
     }
 
     /**
@@ -1962,7 +2120,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         val f = VfAspectFit.fill(viewportWidth, viewportHeight, frameW, frameH, rotation)
         glViewport(f[0], f[1], f[2], f[3])
         val rect = Rect(f[0], f[1], f[0] + f[2], f[1] + f[3])
-        if (rect != lastContentRect) {
+        if (rect != lastContentRect || statDisplay.isEmpty()) {
+            statDisplay = "${viewportWidth}×${viewportHeight}"
             lastContentRect.set(rect)
             try {
                 onContentRectChanged?.invoke(VfContentGeometry(Rect(rect), frameW, frameH, rotation))
@@ -1973,16 +2132,21 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     }
 
     /** Rotation/mirror UVs + fullscreen quad attribs. GL worker only. */
-    private fun bindQuadAttribs(position: Int, uv: Int, rotation: Int, mirrored: Boolean) {
-        // UVs depend only on orientation. Reuse the same eight floats between
-        // changes instead of allocating a list and Pairs on every preview frame.
-        if (coordinateRotation != rotation || coordinateMirrored != mirrored) {
+    private fun bindQuadAttribs(position: Int, uv: Int, rotation: Int, mirrored: Boolean,
+                                zoom: Float = previewZoom, crop: LuxWindow = LuxWindow.FULL) {
+        // Zoom the linear data, keeping the surface full size for PixelCopy.
+        if (coordinateRotation != rotation || coordinateMirrored != mirrored ||
+            coordinateZoom != zoom || coordinateWindow != crop) {
             coordinates.clear()
-            for ((x, y) in listOf(0f to 1f, 1f to 1f, 0f to 0f, 1f to 0f)) {
-                val point = RawPreviewGeometry.sensorPoint(x, y, rotation, mirrored)
-                coordinates.put(point.first).put(point.second)
+            val z = zoom * crop.scale
+            for (i in 0..3) {
+                val point = RawPreviewGeometry.sensorPoint((i and 1).toFloat(),if (i < 2) 1f else 0f,rotation,mirrored)
+                coordinates.put(LuxPreviewDetail.sample(point.first, z) + crop.dx)
+                    .put(LuxPreviewDetail.sample(point.second, z) + crop.dy)
             }
             coordinates.flip()
+            coordinateWindow = crop
+            coordinateZoom = zoom
             coordinateRotation = rotation
             coordinateMirrored = mirrored
         }
@@ -2034,6 +2198,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             // Dropped frame carries no new cost sample; the queued draw
             // already covers the newer pending frame.
             if (shouldDropForFence()) return@Runnable
+            val drawStarted = SystemClock.elapsedRealtime()
             coverPresentViewport(frame.width, frame.height, frame.rotation)
             glUseProgram(program)
             glActiveTexture(GL_TEXTURE0)
@@ -2049,17 +2214,25 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_RGBA, if (frame.halfOutput) GLES30.GL_HALF_FLOAT else GL_UNSIGNED_BYTE, frame.pixels)
             }
             applyCpuTonemap(frame, frame.width, frame.height)
-            bindQuadAttribs(positionLoc, uvLoc, frame.rotation, frame.mirrored)
+            val zoom = previewZoom
+            val crop = steadyWindow(frame,zoom)
+            bindQuadAttribs(positionLoc, uvLoc, frame.rotation, frame.mirrored,zoom,crop)
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
             checkPresent()
             insertFrameFence()
-            synchronized(lock) { if (frame.epoch == epoch) lastDisplayed = frame.timestamp }
+            synchronized(lock) {
+                if (frame.epoch == epoch) {
+                    lastDisplayed = frame.timestamp
+                    displayedWindow = crop.view(frame.rotation,frame.mirrored)
+                }
+            }
+            noteDetailCost(frame.width, frame.height, drawStarted, frame.offerMs)
             noteFrameRendered(frame.epoch, gpu = false)
         } catch (failure: Exception) {
             noteGlFailure("GL failed", failure)
         } finally {
             vfWorkOutstanding = false
-            synchronized(lock) { free.addLast(frame) }
+            synchronized(lock) { free.addFirst(frame) }
         }
     }
 
@@ -2262,6 +2435,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             }
             try {
                 val toneStarted = SystemClock.elapsedRealtime()
+                val zoom = previewZoom
+                val crop = steadyGpuWindow(frame,zoom)
                 coverPresentViewport(frame.width, frame.height, frame.rotation)
                 if (!bayer) {
                     glUseProgram(program)
@@ -2275,7 +2450,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                         return@Runnable
                     }
                     applyCpuTonemap(frame, frame.width, frame.height)
-                    bindQuadAttribs(positionLoc, uvLoc, frame.rotation, frame.mirrored)
+                    bindQuadAttribs(positionLoc, uvLoc, frame.rotation, frame.mirrored,zoom,crop)
                 } else {
                     glUseProgram(gpuProgram)
                     glActiveTexture(GL_TEXTURE0)
@@ -2288,6 +2463,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                     glUniform2i(gpuQuadBaseLoc, frame.left, frame.top)
                     glUniform2i(gpuFrameSizeLoc, frame.width, frame.height)
                     glUniform1i(gpuStepLoc, frame.step)
+                    if (gpuLuxPhotoLoc >= 0) glUniform1i(gpuLuxPhotoLoc, photoDetail())
+                    bindPeak(gpuLuxPeakLoc)
                     glUniform4i(gpuChansLoc, frame.channels[0], frame.channels[1], frame.channels[2], frame.channels[3])
                     val (blackQ, denQ) = VfLevels.toFixedQ6(frame.levels, frame.white)
                     glUniform4i(gpuBlackQLoc, blackQ[0], blackQ[1], blackQ[2], blackQ[3])
@@ -2313,7 +2490,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                     glUniform1f(gpuHighlightShoulderLoc, frame.highlightShoulder)
                     glUniform1f(gpuExposureEvLoc, frame.exposureEv)
                     bindGpuLens(frame)
-                    bindQuadAttribs(gpuPositionLoc, gpuUvLoc, frame.rotation, frame.mirrored)
+                    bindQuadAttribs(gpuPositionLoc, gpuUvLoc, frame.rotation, frame.mirrored,zoom,crop)
                 }
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
                 // Both imports need completion before destroying their EGLImage.
@@ -2325,7 +2502,12 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                 checkPresent()
                 val swapMs = SystemClock.elapsedRealtime() - toneStarted - toneMs
                 insertFrameFence()
-                synchronized(lock) { if (frame.epoch == epoch) lastDisplayed = frame.timestamp }
+                synchronized(lock) {
+                    if (frame.epoch == epoch) {
+                        lastDisplayed = frame.timestamp
+                        displayedWindow = crop.view(frame.rotation,frame.mirrored)
+                    }
+                }
                 if (bayer) consecutiveGpuFailures = 0 else {
                     consecutiveVulkanFailures[presentedTier.ordinal] = 0
                     // A rendered frame proves the device healthy: repeated
@@ -2340,6 +2522,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
                 noteFrameRendered(frame.epoch, gpu = true)
                 val drawFinished = SystemClock.elapsedRealtime()
                 val drawMs = drawFinished - drawStarted
+                noteDetailCost(frame.width, frame.height, drawStarted)
                 if (drawMs >= 34L && drawFinished - lastSlowRenderLogMs >= 1000L) {
                     lastSlowRenderLogMs = drawFinished
                     Log.i("RawViewfinder", "Slow RAW draw: total=${drawMs}ms compute=${computeMs}ms tone=${toneMs}ms swap=${swapMs}ms age=${drawStarted - frame.timestamp}ms")
@@ -2679,7 +2862,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
     }
 
     private fun loadVulkanImageSpv(): ByteArray? = try {
-        context.assets.open("shaders/vf/vf_superpixel_img_linear.spv").use { it.readBytes() }
+        context.assets.open("shaders/vf/lux_vf_superpixel_img_linear.spv").use { it.readBytes() }
     } catch (e: Exception) {
         Log.w("RawViewfinder", "VF Vulkan image SPIR-V missing", e)
         null
@@ -2731,7 +2914,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
 
     /** SPIR-V bytes for Vulkan bring-up; null when the asset is missing. GL worker only. */
     private fun loadVulkanSpv(): ByteArray? = try {
-        context.assets.open("shaders/vf/vf_superpixel_linear.spv").use { it.readBytes() }
+        context.assets.open("shaders/vf/lux_vf_superpixel_linear.spv").use { it.readBytes() }
     } catch (e: Exception) {
         Log.w("RawViewfinder", "VF Vulkan SPIR-V missing", e)
         null
@@ -2880,6 +3063,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         quadBaseLoc = glGetUniformLocation(program, "u_quadBase")
         frameSizeLoc = glGetUniformLocation(program, "u_frameSize")
         stepLoc = glGetUniformLocation(program, "u_step")
+        luxPhotoLoc = glGetUniformLocation(program, "u_luxPhoto")
+        luxPeakLoc = glGetUniformLocation(program, "u_luxPeak")
         // Tone uniforms (AgX/ACES/look/display P3) moved into the baked VfToneLut.
         check(gainsLoc >= 0 && colorLoc >= 0 && camToAcesLoc >= 0 && cameraWhiteLoc >= 0 &&
             positionLoc >= 0 && uvLoc >= 0 &&
@@ -2981,6 +3166,8 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
             gpuQuadBaseLoc = glGetUniformLocation(id, "u_quadBase")
             gpuFrameSizeLoc = glGetUniformLocation(id, "u_frameSize")
             gpuStepLoc = glGetUniformLocation(id, "u_step")
+            gpuLuxPhotoLoc = glGetUniformLocation(id, "u_luxPhoto")
+            gpuLuxPeakLoc = glGetUniformLocation(id, "u_luxPeak")
             gpuChansLoc = glGetUniformLocation(id, "u_chans")
             gpuBlackQLoc = glGetUniformLocation(id, "u_blackQ")
             gpuDenQLoc = glGetUniformLocation(id, "u_denQ")
@@ -3023,7 +3210,7 @@ class RawViewfinder @JvmOverloads constructor(context: Context, attrs: Attribute
         // Runs on the GL worker: release native Vulkan imports first, then our refs.
         vfHint.close()
         try {
-            VfVulkan.resetNative()
+            if (VfVulkan.available) VfVulkan.resetNative()
         } catch (_: Exception) {
             // Best effort: the GL context is going away regardless.
         }

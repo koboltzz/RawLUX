@@ -48,6 +48,7 @@ class BguViewfinder @JvmOverloads constructor(
     @Volatile private var targetLongEdge = 1080
     @Volatile private var recordMode = false
     @Volatile private var powerSave = false
+    @Volatile internal var luxSaver = false
     @Volatile private var mergeLight = false
     @Volatile private var renderJpeg = true
     @Volatile private var evStrength = 1f
@@ -94,7 +95,7 @@ class BguViewfinder @JvmOverloads constructor(
      */
     internal fun effectiveTargetLongEdge(packed: Boolean = false): Int {
         val base = bguEffectiveTarget(
-            userTarget = targetLongEdge,
+            userTarget = LuxPreviewDetail.renderEdge(targetLongEdge, luxSaver, recordMode || powerSave || mergeLight),
             surfaceLongEdge = maxOf(width, height),
             gpuPath = !packed && !cpuFallback && !cpuForced,
             recordMode = recordMode,
@@ -109,6 +110,7 @@ class BguViewfinder @JvmOverloads constructor(
         // latched with hysteresis in offer(); record/power-save and the
         // CPU guide never boost.
         if (mergeLight) return minOf(base, VfResolution.MERGE_MAX)   // merge owns the GPU: cheap guide, no boost
+        if (luxSaver) return minOf(base, VfResolution.MAX)
         return if (!packed && guideBoost && !cpuFallback && !cpuForced && !recordMode && !powerSave)
             maxOf(base, BOOST_TARGET) else base
     }
@@ -419,8 +421,8 @@ class BguViewfinder @JvmOverloads constructor(
             statBusy++
             return
         }
-        MemoryLeakDiagnostics.bguVfFrame()
-        if (now >= memSampleNextMs) {
+        if (MemoryLeakDiagnostics.collecting) MemoryLeakDiagnostics.bguVfFrame()
+        if (MemoryLeakDiagnostics.collecting && now >= memSampleNextMs) {
             memSampleNextMs = now + MemoryLeakDiagnostics.PERIODIC_INTERVAL_MS
             MemoryLeakDiagnostics.sample("bgu-vf-preview", extra = "offers=$seq")
         }

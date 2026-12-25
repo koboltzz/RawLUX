@@ -22,14 +22,33 @@ internal fun MainActivity.redmiRootMode(): LapisRootProfile.Mode =
  * Beside the exposure mode dial, the round resolution button toggles, independently of zoom,
  * the sensor-size output and the kept x2 solve, labelled in MP like the lens switcher.
  */
+internal fun LkrZoom.cropLabel() = "RAW Crop $label"
+
+internal fun MainActivity.showRawCropHelp() {
+    val panel = LuxPanel(this,"RAW Crop")
+        .body("Tap to cycle 1×, 1.5× and 2× on the same lens. At 1× LK-R uses the full frame. At 1.5× and 2× it merges the centre of the RAW frames.")
+    if (captureRawPixels > 0) {
+        val sizes = listOf(LkrZoom.X1,LkrZoom.X1_5,LkrZoom.X2).joinToString("\n") { zoom ->
+            "${zoom.label}    ${lkrMegapixelLabel(true,zoom)}"
+        }
+        panel.section("Full resolution on this lens",sizes)
+    }
+    panel.section("MP button","Switch between full resolution and sensor size. At sensor size the output dimensions stay the same for all three crops.")
+        .action("Done").show()
+}
+
 internal fun MainActivity.wireLkrZoomChip() {
     findViewById<TextView>(R.id.lkrZoomChip).setOnClickListener { chip ->
         val next = mfsrSettings.lkrZoom.nextZoom()
         if (applyMfsrSettings(mfsrSettings.copy(lkrZoom = next))) {
             chip.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            setStatus("LK-R ZOOM ${next.label}")
+            setStatus("RAW CROP ${next.label}")
             updateLkrZoomChip()
         }
+    }
+    findViewById<TextView>(R.id.lkrZoomChip).setOnLongClickListener {
+        showRawCropHelp()
+        true
     }
     findViewById<TextView>(R.id.lkrResChip).setOnClickListener { button ->
         // Same round button for both sharp-merge engines: LK-R keeps its x2
@@ -54,7 +73,7 @@ internal fun MainActivity.wireLkrZoomChip() {
 
 /**
  * Output size in MP from the live RAW size: sensor MP, or the x2 solve of the
- * framed crop (1x: 4x pixels, 1.5x: ~2.25x, 2x: sensor size). Falls back to "1×" / "2×".
+ * framed crop (1x: 4x pixels, 1.5x: ~1.78x, 2x: sensor size). Falls back to "1×" / "2×".
  */
 internal fun MainActivity.lkrMegapixelLabel(fullRes: Boolean, zoom: LkrZoom): String {
     val base = captureRawPixels
@@ -80,8 +99,8 @@ internal fun MainActivity.updateLkrZoomChip() {
     (chip as? RotatingContent)?.contentRotation = controlRotationDegrees
     (res as? RotatingContent)?.contentRotation = controlRotationDegrees
     val zoom = if (shown) mfsrSettings.lkrZoom else LkrZoom.X1
-    chip.text = "SR ${zoom.label}"
-    chip.contentDescription = "LK-R zoom ${zoom.label}. Tap to cycle 1×, 1.5×, 2×."
+    chip.text = zoom.cropLabel()
+    chip.contentDescription = "${zoom.cropLabel()}. Tap to cycle 1×, 1.5× and 2×. Hold for output sizes."
     val zoomed = zoom != LkrZoom.X1
     chip.setBackgroundResource(if (zoomed) R.drawable.control_chip_active else R.drawable.control_chip)
     chip.setTextColor(getColor(if (zoomed) R.color.accent_dark else R.color.text_primary))
@@ -97,14 +116,18 @@ internal fun MainActivity.updateLkrZoomChip() {
     applyLkrPreviewZoom(zoom.factor)
 }
 
-/** Centre-scales every viewfinder surface (the parent frame clips to the screen). */
+/** RAW zoom is applied in the renderer. The system view also defines the tap/face mapping. */
 private fun MainActivity.applyLkrPreviewZoom(factor: Float) {
-    for (id in intArrayOf(R.id.viewfinder, R.id.rawViewfinder, R.id.bguViewfinder)) {
+    var changed = false
+    findViewById<RawViewfinder>(R.id.rawViewfinder)?.setPreviewScale(factor)
+    for (id in intArrayOf(R.id.viewfinder, R.id.bguViewfinder)) {
         findViewById<View>(id)?.let { v ->
             if (v.scaleX != factor || v.scaleY != factor) {
                 v.scaleX = factor
                 v.scaleY = factor
+                changed = true
             }
         }
     }
+    if (changed) onPreviewZoomChanged()
 }

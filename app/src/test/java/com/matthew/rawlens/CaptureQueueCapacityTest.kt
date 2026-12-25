@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureQueueCapacityTest {
+    @Test fun queuedInputMayOverlapOnlyWhereReaderAndRamAllow() {
+        val cap = CaptureQueueCapacity
+        assertEquals(22,cap.withStagingOverlap(20,6,10,61))
+        assertEquals(61,cap.withStagingOverlap(61,59,10,61))
+        assertTrue(cap.acceptsMerge(120,6,6,22,10,Int.MAX_VALUE))
+        assertFalse(cap.acceptsMerge(120,6,6,21,10,Int.MAX_VALUE))
+        assertTrue(cap.canOverlap(6,6,4096L*3072,4096L*1024*1024))
+        assertFalse(cap.canOverlap(6,6,4096L*3072,1000L*1024*1024))
+        assertFalse(cap.canOverlap(6,6,4096L*3072,null))
+        assertFalse(cap.canOverlap(6,6,8192L*6144,4096L*1024*1024))
+    }
+
     @Test fun `merge can capture again during development but respects held RAW buffers`() {
         assertFalse(CaptureQueueCapacity.acceptsMerge(1, 8, 8, 22, 10))
         // Merge finished consuming its RAW inputs; development and saving continue.

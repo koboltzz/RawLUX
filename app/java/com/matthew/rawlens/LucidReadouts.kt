@@ -10,7 +10,7 @@ internal enum class LucidDenoise(
 ) {
     CHROMA("Chroma denoise", "Color noise before JPEG encoding. Above 75%, LK-R targets extra color specks at high ISO.", 100, Lucid.DEFAULT_COLOR),
     LUMA("Luma denoise", "Above ISO 1600. High values can soften fine textures.", 100, LuxJpeg.DEFAULT_LUMA),
-    SHARP("Edge sharpening", "Sharpens defined edges and softer lines. Higher values can emphasize fine grain.", 100, 0),
+    SHARP("Edge sharpening", "Sharpens contours and narrow strokes such as small lettering. Start at 15% for everyday use. Set to 0% to turn off.", 100, LuxJpeg.FRESH_SHARP),
     QUALITY("JPEG quality", "Higher quality makes larger files", 99, 98),
     BASE("LK-R base denoise", "During RAW merge · Range 0.1 to 3.0", 29, 5);
 
@@ -40,7 +40,7 @@ internal data class LucidHdrText(val line: String, val note: String, val tile: S
             val summary = when {
                 mode == LkrHdrMode.OFF -> "Same exposure for every frame. Bright areas may clip."
                 frames < 3 -> "Needs at least 3 frames."
-                mode == LkrHdrMode.AUTO -> "ZSL only. The camera chooses exposures for the scene."
+                mode == LkrHdrMode.AUTO -> "The camera chooses exposures for the scene."
                 mode == LkrHdrMode.HIGHLIGHTS -> {
                     val count = Lucid.shortCount(frames)
                     "${frames - count} standard exposures and " +
@@ -53,7 +53,7 @@ internal data class LucidHdrText(val line: String, val note: String, val tile: S
                 mode == LkrHdrMode.X9U -> "One long exposure for shadows. Very bright windows may still clip."
                 mode == LkrHdrMode.WINDOW -> "${frames - Lucid.shortCount(frames) - 1} standard exposures. One long exposure for shadows and an extra stop for bright windows."
                 frames == 4 -> "Extreme highlights. No long exposure for shadows at 4 frames."
-                else -> "Extreme highlights. Less shadow support. Adds +1.5 EV only if the exposure fits within 125 ms."
+                else -> "Extreme highlights. Fewer normal frames can increase noise. Adds +1.5 EV up to 125 ms, which can blur moving subjects."
             }
             return label.line + "\n" + summary
         }
@@ -67,7 +67,7 @@ internal data class LucidHdrText(val line: String, val note: String, val tile: S
             if (mode == LkrHdrMode.AUTO) {
                 val choices = (LkrHdrDecision.SHORT_EVS.take(frames - 2) + LkrHdrDecision.LONG_EV)
                     .joinToString(" / ") { ev(it) }
-                return LucidHdrText("Auto · ZSL only", "$choices EV as needed", "EV BRACKET\nAUTO ZSL")
+                return LucidHdrText("Auto · ZSL Mode only", "$choices EV as needed", "EV BRACKET\nAUTO ZSL")
             }
             // The same planner drives capture and the labels. Maximum's long frame is conditional.
             fun stops(longFits: Boolean) = LkrHdrDecision.decide(mode, null, 0.0, longFits, frames).evs

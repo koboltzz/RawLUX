@@ -10,7 +10,7 @@ import java.util.TimeZone
 /**
  * Single source of truth for capture file names.
  *
- * Scheme: `IMG_YYYYMMDD_HHMMSS_mmm[_TYPE]_R1_0.ext` (e.g. `IMG_20260910_133342_527_R1_0.dng`).
+ * Scheme: `IMG_YYYYMMDD_HHMMSS_mmm[_TYPE]_R1_1_B9.ext` (e.g. `IMG_20260910_133342_527_R1_1_B9.dng`).
  *
  * Properties:
  * - Unique per millisecond; burst/source frames sharing one timestamp stay unique via `_Fxx`.
@@ -18,12 +18,12 @@ import java.util.TimeZone
  * - Human-readable; capture parameters (ISO, shutter, WB, EV, sensor ID) belong in
  *   DNG/EXIF metadata, never in the name.
  * - Every output of one capture shares the same timestamp stem so related files group
- *   together: `IMG_<ts>_R1_0.dng` + `IMG_<ts>_R1_0.jpg`, or `IMG_<ts>_F00.dng` … + `IMG_<ts>_HDR.dng`.
+ *   together: `IMG_<ts>_R1_1_B9.dng` + `IMG_<ts>_R1_1_B9.jpg`, or `IMG_<ts>_F00.dng` … + `IMG_<ts>_HDR.dng`.
  */
 object CaptureFileNames {
     // PhotonCamera-parity naming. Future SR hook: re-add TYPE_SR/TYPE_MOSAIC here.
     const val PREFIX = "IMG"
-    const val REVISION = "_R1_0"
+    val REVISION = "_" + BuildConfig.VERSION_NAME.replace('.','_').replace('-','_')
     const val TYPE_HDR = "HDR"
     const val TYPE_RAW = "RAW"
     const val TYPE_LINEAR = "LINEAR"
@@ -60,12 +60,13 @@ object CaptureFileNames {
             "_${it.uppercase(Locale.US)}"
         }.orEmpty()
         val tag = if (extension.lowercase(Locale.ROOT) in setOf("jpg", "jpeg", "jxl", "dng")) REVISION else ""
-        val burst = burstFrames?.takeIf { it > 0 && tag.isNotEmpty() }?.let { "_B$it" }.orEmpty()
-        return "${stem(captureTimeMillis)}$suffix$tag$burst.$extension"
+        val burst = burstFrames?.takeIf { it > 0 && tag.isNotEmpty() }?.let { "_N$it" }.orEmpty()
+        return "${stem(captureTimeMillis)}$suffix$burst$tag.$extension"
     }
 
     /**
-     * Appends `_<lut>` before the extension, e.g. `IMG_<ts>_HDR_Kodak-2383_R1_0.jpg`. The LUT name is
+     * The optional N suffix records the requested burst. B always identifies the running build.
+     * Appends `_<lut>` before the extension, e.g. `IMG_<ts>_HDR_Kodak-2383_R1_1_B9.jpg`. The LUT name is
      * reduced to `[A-Za-z0-9-]`, `.cube` dropped, max 32 chars; a blank result leaves the name unchanged.
      */
     fun withLutName(displayName: String, lutName: String?): String {
@@ -74,14 +75,14 @@ object CaptureFileNames {
         if (tag.isNullOrEmpty()) return displayName
         val dot = displayName.lastIndexOf('.')
         val base = displayName.substring(0, dot)
-        val index = Regex(REVISION + "(?:_B[0-9]+)?$").find(base)?.range?.first ?: dot
+        val index = Regex("(?:_N[0-9]+)?_R[0-9]+_[0-9]+(?:_B[0-9]+)?$").find(base)?.range?.first ?: dot
         return displayName.substring(0, index) + "_" + tag + displayName.substring(index)
     }
 
-    /** Plain single-shot DNG: `IMG_<ts>_R1_0.dng`. */
+    /** Plain single-shot DNG: `IMG_<ts>_R1_1_B9.dng`. */
     fun singleDng(captureTimeMillis: Long): String = fileName(captureTimeMillis, null, "dng")
 
-    /** Plain single-shot JPEG sharing its DNG's stem: `IMG_<ts>_R1_0.jpg`. */
+    /** Plain single-shot JPEG sharing its DNG's stem: `IMG_<ts>_R1_1_B9.jpg`. */
     fun singleJpeg(captureTimeMillis: Long): String = fileName(captureTimeMillis, null, "jpg")
 
     /** Merged HDR outputs: `IMG_<ts>_HDR.dng` / `IMG_<ts>_HDR.jpg`. */

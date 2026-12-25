@@ -13,8 +13,6 @@ import com.matthew.rawlens.MainActivity.Companion.KEY_FACE_PRIORITY
 import com.matthew.rawlens.MainActivity.Companion.KEY_AFC_POINT
 
 
-import com.matthew.rawlens.MainActivity.Companion.KEY_HDR_BRACKET_STOPS
-import com.matthew.rawlens.MainActivity.Companion.KEY_LKR_HDR_DEBUG
 
 
 
@@ -50,7 +48,6 @@ import android.widget.ImageButton
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ScrollView
-import android.graphics.Typeface
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
@@ -59,7 +56,6 @@ import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
 import java.io.File
 import java.util.Locale
 import android.os.Build
@@ -80,6 +76,7 @@ internal fun MainActivity.showExposureSettings(p: SettingsPage, lensPage: Boolea
         sidecarSettingsStatus = null
         content.removeAllViews()
         if (!lensPage) {
+            addLuxBrackets(p)
             content.addView(sectionTitle("Manual exposure"))
             content.addView(p.kit.settingsCheck("Extended shutter range",
                 controller.extendedManualShutterEnabled()).apply {
@@ -512,30 +509,6 @@ internal fun MainActivity.showExposureSettings(p: SettingsPage, lensPage: Boolea
             setTextColor(getColor(R.color.text_secondary))
             textSize = 11f
         })
-        content.addView(sectionTitle("Exposure brackets"))
-        content.addView(sectionDesc("Brackets uses ±2 EV by default and ±4 EV with Wide bracket enabled. It captures 3 frames and saves every frame as its own DNG (IMG_<time>_F00/F01/F02). No merge."))
-        content.addView(SettingsSwitch(this).apply {
-            text = "Wide bracket (±4 EV)"
-            setTextColor(getColor(R.color.text_primary))
-            isChecked = hdrBracketStops() == 4
-            setOnCheckedChangeListener { _, enabled ->
-                val stops = if (enabled) 4 else 2
-                lensPreferences().edit().putInt(KEY_HDR_BRACKET_STOPS, stops).apply()
-                setStatus("BRACKETS ±${stops} EV")
-                updateQuickControls()
-            }
-        })
-        content.addView(SettingsSwitch(this).apply {
-            text = "LK-R test bracket"
-            setTextColor(getColor(R.color.text_primary))
-            isChecked = lkrHdrDebugBracket()
-            setOnCheckedChangeListener { _, enabled ->
-                lensPreferences().edit().putBoolean(KEY_LKR_HDR_DEBUG, enabled).apply()
-                setStatus(if (enabled) "HDR DEBUG" else "BRACKETS ±${hdrBracketStops()} EV")
-                updateQuickControls()
-            }
-        })
-        content.addView(sectionDesc("With the Brackets toggle on, the shutter saves up to 8 DNGs (as many as the RAW queue holds, 6 on most phones: 3 × 0, 2 × −2, 1 × +1.5 EV; F00 = 0 EV reference, long frame last, max 1/8 s) for testing the LK-R HDR merge. Hold still-ish; no merge yet."))
         content.addView(sectionTitle("Face priority"))
         content.addView(sectionDesc("HAL face detection steers AF/AE to the largest face (sand box). Tap targets override faces; manual sensor modes ignore the regions but still show boxes."))
         content.addView(SettingsSwitch(this).apply {
@@ -567,5 +540,71 @@ internal fun MainActivity.showExposureSettings(p: SettingsPage, lensPage: Boolea
         polish()
         p.kit.collapseSection("ETTR", "ETTR", "Expose to the right: headroom and limits")
         p.kit.collapseSection("RAW HDR", "RAW HDR", "Two-exposure RAW HDR")
-        p.kit.collapseSection("Exposure brackets", "Exposure brackets", "Bracket spacing and merge")
+}
+
+/** The menu shows the stored preference even when LK-R or P is temporarily inactive. */
+private fun MainActivity.addLuxBrackets(p: SettingsPage) {
+    val prefs = LkrTuning.prefs(this)
+    val kit = p.kit
+    val frames = mfsrSettings.copy(engine = MfsrEngine.LKR).activeFrameCount(
+        lensPreferences().getInt(MainActivity.KEY_RAW_ZSL_FRAME_COUNT, MainActivity.DEFAULT_RAW_ZSL_FRAME_COUNT))
+    fun automatic() = prefs.getBoolean(LuxAutoBracket.KEY, true) && mfsrSettings.lkrHdr != LkrHdrMode.OFF
+    val auto = kit.settingsCheck("Auto Highlight", automatic())
+    val rows = android.widget.RadioGroup(this).apply {
+        orientation = LinearLayout.VERTICAL
+        // Split the space between the card edge and the title around the dot.
+        setPaddingRelative(kit.dp(8),0,0,0)
+    }
+    val selections = mutableMapOf<LkrHdrMode, Int>()
+    var syncing = false
+    fun sync() {
+        syncing = true
+        val on = automatic()
+        auto.isChecked = on
+        if (on) rows.clearCheck() else rows.check(selections.getValue(mfsrSettings.lkrHdr))
+        syncing = false
+    }
+    p.content.addView(kit.sectionTitle("LK-R exposure"))
+    p.content.addView(auto)
+    p.content.addView(kit.inlineHint("In Program Mode, Auto Highlight can use one short exposure first to protect bright areas. Short or noisy bursts keep normal exposures. Turn it off to use your manual preset."))
+    val count = if (frames == 1) "1 frame" else "$frames frames"
+    p.content.addView(kit.sectionTitle("Manual EV brackets · $count"))
+    p.content.addView(kit.inlineHint("Selecting a preset turns off Auto Highlight. Choose Off for 0 EV throughout."))
+    val modes = listOf(LkrHdrMode.X9U, LkrHdrMode.WINDOW, LkrHdrMode.ON,
+        LkrHdrMode.HIGHLIGHTS, LkrHdrMode.AUTO, LkrHdrMode.OFF)
+    for (mode in modes) {
+        val choice = LucidHdrText.choice(mode, frames)
+        val split = choice.indexOf('\n')
+        rows.addView(android.widget.RadioButton(this).apply {
+            id = View.generateViewId()
+            selections[mode] = id
+            isSaveEnabled = false
+            isSingleLine = false
+            setAllCaps(false)
+            // Match the standard settings switch. SettingsKit applies the same
+            // title size to switches and radio buttons when polishing the page.
+            typeface = auto.typeface
+            letterSpacing = auto.letterSpacing
+            text = SpannableString(choice).apply {
+                setSpan(android.text.style.RelativeSizeSpan(.88f), split + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(getColor(R.color.text_secondary)), split + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            setOnClickListener {
+                if (automatic() || mode != mfsrSettings.lkrHdr) manualBracket(mode)
+                // A busy capture can reject a change. Reflect the accepted camera state.
+                sync()
+            }
+        }, android.widget.RadioGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+    p.content.addView(rows)
+    sync()
+    auto.setOnCheckedChangeListener { _, checked ->
+        if (syncing) return@setOnCheckedChangeListener
+        if (!checked || mfsrSettings.lkrHdr != LkrHdrMode.OFF ||
+            applyMfsrSettings(mfsrSettings.copy(lkrHdr = LkrHdrMode.HIGHLIGHTS))) {
+            prefs.edit().putBoolean(LuxAutoBracket.KEY, checked).apply()
+            updateQuickControls()
+        }
+        sync()
+    }
 }

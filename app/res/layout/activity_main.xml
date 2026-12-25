@@ -166,9 +166,10 @@
         android:background="@drawable/control_chip"
         android:gravity="center"
         android:minWidth="56dp"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:text="SR 1×"
+        android:paddingStart="9dp"
+        android:paddingEnd="9dp"
+        android:maxLines="1"
+        android:text="RAW Crop 1×"
         android:textColor="@color/text_primary"
         android:textSize="12sp"
         android:textStyle="bold"
@@ -432,7 +433,7 @@
             </LinearLayout>
             <LinearLayout android:id="@+id/monitorQuickSection" android:visibility="gone" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:orientation="vertical">
                 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:baselineAligned="false">
-                <com.matthew.rawlens.QuickControlTileView android:id="@+id/gridQuick" style="@style/QuickControlTile" android:text="GRID\nTHIRDS" />
+                <com.matthew.rawlens.QuickControlTileView android:id="@+id/gridQuick" style="@style/QuickControlTile" android:text="GRID · HOLD\nTHIRDS" />
                 <com.matthew.rawlens.QuickControlTileView android:id="@+id/histogramQuick" style="@style/QuickControlTile" android:layout_marginStart="8dp" android:text="SCOPE\nHISTO" />
                 <com.matthew.rawlens.QuickControlTileView android:id="@+id/levelQuick" style="@style/QuickControlTile" android:layout_marginStart="8dp" android:text="LEVEL\nOFF" />
                 <com.matthew.rawlens.QuickControlTileView android:id="@+id/aeMeteringQuick" style="@style/QuickControlTile" android:layout_marginStart="8dp" android:text="AE METER\nAUTO" />
@@ -678,22 +679,29 @@
     </LinearLayout>
 
     <!-- Absolute overlay. It never participates in preview or panel measurement. -->
-    <TextView
-        android:id="@+id/luxAutoMessage"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:visibility="invisible"
-        android:importantForAccessibility="yes"
-        android:accessibilityLiveRegion="polite"
-        android:fontFamily="sans-serif-medium"
-        android:includeFontPadding="false"
-        android:maxLines="1"
-        android:ellipsize="end"
-        android:gravity="center"
-        android:textSize="13sp"
-        android:textColor="@color/accent"
-        android:text="Highlights only · Auto" />
+    <com.matthew.rawlens.LuxNoticeLayout
+        android:id="@+id/luxNoticeHost"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:clipChildren="false">
+        <TextView
+            android:id="@+id/luxAutoMessage"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|center_horizontal"
+            android:visibility="invisible"
+            android:importantForAccessibility="yes"
+            android:accessibilityLiveRegion="polite"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="3"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:textSize="13sp"
+            android:textColor="@color/accent"
+            android:text="Auto Highlight · Noise Protection · 48× 0 EV" />
+    </com.matthew.rawlens.LuxNoticeLayout>
 
     <com.matthew.rawlens.NightCaptureOverlay
         android:id="@+id/nightOverlay"

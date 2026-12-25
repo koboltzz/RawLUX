@@ -57,7 +57,7 @@ object AgxDisplayTransform {
         val settings = input.resolvedForPlatform()
         val outputMatrix = if (settings.displayP3) REC2020_TO_DISPLAY_P3 else REC2020_TO_SRGB
         val look = ToneLook.values(settings)
-        val aces = settings.toneMapper == PhotoToneMapper.ACES_2
+        val aces = settings.toneMapper == PhotoToneMapper.ACES_2 || settings.toneMapper == PhotoToneMapper.NTRL
         val sigmoidLook = settings.toneLook.bounded()
         val sigmoidParams = SigmoidDisplayTransform.Params.of(sigmoidLook)
         val whiteLog2 = (ln(settings.highlightHeadroom.toDouble()) / LN_2).toFloat()
@@ -79,6 +79,7 @@ object AgxDisplayTransform {
         require(inputAcescg.size == 3 && inputAcescg.all(Float::isFinite))
         val acescg = prepared?.toneBalance(inputAcescg) ?: CameraToneBalance.map(inputAcescg, settings)
         fun pre(rgb: FloatArray) = if (prepared != null) ToneLook.pre(rgb, prepared.look, prepared.aces) else ToneLook.pre(rgb, settings)
+        if (settings.toneMapper == PhotoToneMapper.NTRL) return LuxNtrl.map(pre(acescg), outputMatrix === REC2020_TO_DISPLAY_P3, prepared?.look ?: ToneLook.values(settings))
         if (settings.toneMapper == PhotoToneMapper.ACES_2) return Aces2DisplayTransform.map(pre(acescg), outputMatrix === REC2020_TO_DISPLAY_P3)
         val sceneRec2020 = map(ACESCG_TO_REC2020_D65, acescg)
         if (settings.toneMapper == PhotoToneMapper.OPENDRT) return OpenDrt.map(sceneRec2020, prepared?.look ?: ToneLook.values(settings), outputMatrix === REC2020_TO_DISPLAY_P3)
@@ -177,6 +178,7 @@ object AgxDisplayTransform {
         val resolved = p.settings
         if (!inputLinear.isFinite()) return 0f
         val linear = inputLinear * CameraToneBalance.gain(inputLinear, resolved.shadowLift, resolved.highlightRecovery)
+        if (resolved.toneMapper == PhotoToneMapper.NTRL) return srgbOetf(LuxNtrl.map(ToneLook.pre(floatArrayOf(linear,linear,linear), p.look, true), false, p.look)[0])
         if (resolved.toneMapper == PhotoToneMapper.ACES_2) return srgbOetf(Aces2DisplayTransform.map(ToneLook.pre(floatArrayOf(linear,linear,linear), p.look, true))[0])
         if (resolved.toneMapper == PhotoToneMapper.OPENDRT) return srgbOetf(OpenDrt.map(floatArrayOf(linear, linear, linear), p.look, false)[0])
         if (resolved.toneMapper == PhotoToneMapper.SIGMOID) return srgbOetf(SigmoidDisplayTransform.curve(linear, p.sigmoidParams))

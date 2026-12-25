@@ -21,13 +21,47 @@ class JpegProcessingService : Service() {
 
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var previous: LuxQueue.State? = null
+    private var previousSaver = false
+    private val prompt = LuxDiscardPrompt(RawLuxProgress.queue)
+    private val instance = java.util.UUID.randomUUID().toString()
+    private var previousActions: LuxDiscardPrompt.Ui? = null
+    private fun actions() = prompt.ui(android.os.SystemClock.elapsedRealtime())
+    private fun command(label: String, kind: String, state: LuxDiscardPrompt.Ui): Notification.Action {
+        val destination = Intent(this,JpegProcessingService::class.java).apply {
+            action = kind
+            data = android.net.Uri.parse("rawlux://queue/$instance/${state.through}/${state.confirmation}")
+        }
+        val tap = PendingIntent.getService(this,0,destination,PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,R.drawable.ic_tune),label,tap)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 31 && kind == LuxDiscardPrompt.DISCARD)
+                    setAuthenticationRequired(true)
+            }.build()
+    }
+
+    private fun handle(intent: Intent) {
+        val parts = intent.data?.pathSegments ?: return
+        if (parts.size != 3 || parts[0] != instance) return
+        val id = parts[1].toLongOrNull() ?: return
+        val token = parts[2].toLongOrNull() ?: return
+        prompt.action(intent.action,id,token,android.os.SystemClock.elapsedRealtime())?.let {
+            RawLuxProgress.requestDiscard(it)
+        }
+    }
+    private fun mergeSaver(state: LuxQueue.State?) = state != null &&
+        (state.saver ?: LkrTuning.prefs(this).getBoolean(X9uPolicy.SAVER, false))
+
     private val refresh = object : Runnable {
         override fun run() {
             val next = RawLuxProgress.read()
-            if (next != previous) {
+            val saver = mergeSaver(next)
+            val controls = actions()
+            if (next != previous || saver != previousSaver || controls != previousActions) {
                 try {
-                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(next, saver, controls))
+                    previousActions = controls
                     previous = next
+                    previousSaver = saver
                 } catch (failure: RuntimeException) {
                     Log.w(TAG, "Cannot refresh LK-R progress", failure)
                 }
@@ -57,8 +91,10 @@ class JpegProcessingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Every foreground start must be acknowledged, including a new start delivered
         // to an existing instance. A fast failed job can queue STOP before onCreate runs.
+        if (intent?.data != null) handle(intent)
         acknowledgeForeground()
-        if (intent?.action == ACTION_STOP) stopSelf(startId)
+        if ((intent?.action == ACTION_STOP || intent?.data != null) && !ProcessingWork.active())
+            stopSelf(startId)
         return START_NOT_STICKY
     }
 
@@ -83,7 +119,9 @@ class JpegProcessingService : Service() {
      */
     private fun acknowledgeForeground(): Boolean {
         return try {
-            val note = notification()
+            val controls = actions()
+            val note = notification(controls = controls)
+            previousActions = controls
             if (Build.VERSION.SDK_INT >= 35) {
                 startForeground(NOTIFICATION_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -104,6 +142,7 @@ class JpegProcessingService : Service() {
     }
 
     private fun sampleDiagnosticsAsync(label: String) {
+        if (!MemoryLeakDiagnostics.collecting) return
         Thread({ MemoryLeakDiagnostics.sample(label) }, "jpeg-service-diag").apply {
             isDaemon = true
             start()
@@ -117,13 +156,17 @@ class JpegProcessingService : Service() {
             "Merging and saving",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shown while RawLens merges, develops and saves photos"
+            description = "Shown while RawLUX merges, develops and saves photos"
             setShowBadge(false)
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun notification(): Notification {
+    private fun notification(
+        state: LuxQueue.State? = RawLuxProgress.read(),
+        saver: Boolean = mergeSaver(state),
+        controls: LuxDiscardPrompt.Ui = actions()
+    ): Notification {
         val activityIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -133,16 +176,23 @@ class JpegProcessingService : Service() {
             activityIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val state = RawLuxProgress.read()
         return Notification.Builder(this, CHANNEL_ID)
             .apply {
                 if (Build.VERSION.SDK_INT >= 31)
                     setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
             .setSmallIcon(R.drawable.ic_tune)
-            .setContentTitle("RawLUX R1.0 · Processing photos")
-            .setContentText(state?.detail ?: "Photo processing continues in the background")
-            .apply { if (state != null) setProgress(100, state.queue, false) }
+            .setContentTitle(controls.title ?: LuxMergeNotice.title(state, saver))
+            .setContentText(controls.text ?: LuxMergeNotice.detail(state, saver))
+            .apply {
+                if (controls.asking) {
+                    addAction(command("Keep merging",LuxDiscardPrompt.KEEP,controls))
+                    addAction(command("Discard ${controls.count}",LuxDiscardPrompt.DISCARD,controls))
+                } else {
+                    if (state != null) setProgress(100, state.queue, controls.stopping > 0)
+                    if (controls.count > 0) addAction(command("Cancel queue",LuxDiscardPrompt.ASK,controls))
+                }
+            }
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
